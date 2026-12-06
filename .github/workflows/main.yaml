@@ -113,16 +113,39 @@ jobs:
       # --memory-swap 24g  ->  12 GB RAM + 12 GB swap = 24 GB total.
       # ============================================================================
       - name: Build Android (APK + OBBs) with explicit swap
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
         run: |
+          UNITY_SERIAL="$(node -e '
+            const license = process.env.UNITY_LICENSE;
+            const marker = "<DeveloperData Value=\"";
+            const start = license?.indexOf(marker) ?? -1;
+            const valueStart = start + marker.length;
+            const end = license?.indexOf("\"/>", valueStart) ?? -1;
+            if (start < 0 || end < 0) {
+              console.error("UNITY_LICENSE is not a valid Unity .ulf license file.");
+              process.exit(1);
+            }
+            process.stdout.write(
+              Buffer.from(license.slice(valueStart, end), "base64")
+                .toString("binary")
+                .slice(4)
+            );
+          ')"
+          test -n "$UNITY_SERIAL" || { echo "Failed to extract a Unity serial from UNITY_LICENSE."; exit 1; }
+          echo "::add-mask::$UNITY_SERIAL"
+
           docker run --rm \
             --workdir /github/workspace \
             --memory 12g \
             --memory-swap 24g \
             --shm-size 2g \
             --cpus=4 \
-            --env UNITY_SERIAL="${{ secrets.UNITY_LICENSE }}" \
-            --env UNITY_EMAIL="${{ secrets.UNITY_EMAIL }}" \
-            --env UNITY_PASSWORD="${{ secrets.UNITY_PASSWORD }}" \
+            --env UNITY_SERIAL="$UNITY_SERIAL" \
+            --env UNITY_EMAIL="$UNITY_EMAIL" \
+            --env UNITY_PASSWORD="$UNITY_PASSWORD" \
             --env SKIP_ACTIVATION=false \
             --env UNITY_VERSION="${{ env.UNITY_VERSION }}" \
             --env PROJECT_PATH=src \
