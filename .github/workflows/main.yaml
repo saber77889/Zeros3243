@@ -1,7 +1,3 @@
-# Put this file in the MASK repo (second GitHub account) at:
-#   .github/workflows/build-android.yml
-#
-# Secrets to add in the MASK repo (Settings > Secrets and variables > Actions):
 #   PRIVATE_REPO        owner/repo of the real private repo (main account)
 #   PRIVATE_REPO_TOKEN  fine-grained PAT from the MAIN account, only that repo, Contents: read-only
 #   UNITY_LICENSE       full text of your Unity .ulf license file
@@ -20,7 +16,7 @@ on:
         default: "main"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -78,24 +74,23 @@ jobs:
           androidExportType: androidPackage
           buildName: app
           buildsPath: build
-          # x86_64 and the split main/patch OBB come from ProjectSettings in the repo.
-          # If you sign the build, add androidKeystoreName / androidKeystoreBase64 /
-          # androidKeystorePass / androidKeyaliasName / androidKeyaliasPass here via secrets.
-
+          
       - name: Show what was built (names only)
         run: ls -lh build/Android || ls -lhR build
 
-      - name: Encrypt output (public repo artifacts are downloadable by any GitHub user)
+      - name: Encrypt and split output (parts under 2 GB, the Release file limit)
         env:
           PW: ${{ secrets.ARTIFACT_PASSWORD }}
         run: |
           sudo apt-get install -y p7zip-full >/dev/null
-          7z a -t7z -mx=1 -mhe=on -p"$PW" output.7z ./build/Android/*
+          mkdir -p parts
+          7z a -t7z -mx=1 -mhe=on -v1900m -p"$PW" parts/output.7z ./build/Android/*
+          ls -lh parts
 
-      - name: Upload encrypted artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: output
-          path: output.7z
-          retention-days: 3
-          compression-level: 0
+      - name: Publish encrypted parts as a Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" parts/* \
+            --title "build-${{ github.run_number }}" \
+            --notes "Encrypted build. Download all parts, then open output.7z.001 with 7-Zip."
