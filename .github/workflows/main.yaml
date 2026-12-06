@@ -52,6 +52,8 @@ jobs:
           sudo swapon /mnt/swapfile2
           free -h
           swapon --show
+          sudo sysctl -w vm.max_map_count=262144
+          sudo sysctl -w vm.overcommit_memory=1
 
       - name: Checkout private repo into neutral folder
         uses: actions/checkout@v4
@@ -91,7 +93,7 @@ jobs:
           androidExportType: androidPackage
           buildName: app
           buildsPath: build
-          dockerMemoryLimit: 24g
+          dockerMemoryLimit: 14g
 
       - name: If the build died, check whether the kernel killed it for memory
         if: failure()
