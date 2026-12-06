@@ -21,7 +21,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 340
     env:
       UNITY_VERSION: 2020.3.42f1
     steps:
@@ -53,13 +53,20 @@ jobs:
           lfs: true
           fetch-depth: 1
 
-      - name: Cache Unity Library
-        uses: actions/cache@v4
+      - name: Restore Unity Library cache
+        id: library-cache
+        uses: actions/cache/restore@v5
         with:
           path: src/Library
-          key: Library-Android-${{ hashFiles('src/Assets/**', 'src/Packages/**', 'src/ProjectSettings/**') }}
+          key: Library-Android-${{ env.UNITY_VERSION }}-${{ github.run_id }}
           restore-keys: |
-            Library-Android-
+            Library-Android-${{ env.UNITY_VERSION }}-
+
+      - name: Cache status
+        run: |
+          echo "cache hit (exact): ${{ steps.library-cache.outputs.cache-hit }}"
+          echo "restored key: ${{ steps.library-cache.outputs.cache-matched-key }}"
+          du -sh src/Library 2>/dev/null || echo "src/Library: not present (first run or cache miss)"
 
       - name: Build Android (APK + OBBs)
         uses: game-ci/unity-builder@v4
@@ -74,7 +81,20 @@ jobs:
           androidExportType: androidPackage
           buildName: app
           buildsPath: build
-          
+
+      - name: Fix Library ownership and show size
+        if: ${{ !cancelled() }}
+        run: |
+          sudo chown -R "$USER" src/Library || true
+          du -sh src/Library || true
+
+      - name: Save Unity Library cache
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v5
+        with:
+          path: src/Library
+          key: Library-Android-${{ env.UNITY_VERSION }}-${{ github.run_id }}
+
       - name: Show what was built (names only)
         run: ls -lh build/Android || ls -lhR build
 
