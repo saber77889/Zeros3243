@@ -41,7 +41,17 @@ jobs:
           haskell: true
           large-packages: false
           docker-images: false
-          swap-storage: true
+          swap-storage: false
+
+      - name: Add extra swap (Unity player build can peak far above 16 GB RAM)
+        run: |
+          df -h /mnt
+          sudo fallocate -l 16G /mnt/swapfile2
+          sudo chmod 600 /mnt/swapfile2
+          sudo mkswap /mnt/swapfile2
+          sudo swapon /mnt/swapfile2
+          free -h
+          swapon --show
 
       - name: Checkout private repo into neutral folder
         uses: actions/checkout@v4
@@ -81,6 +91,13 @@ jobs:
           androidExportType: androidPackage
           buildName: app
           buildsPath: build
+          dockerMemoryLimit: 24g
+
+      - name: If the build died, check whether the kernel killed it for memory
+        if: failure()
+        run: |
+          free -h
+          sudo dmesg 2>/dev/null | grep -i -E "out of memory|killed process" | tail -n 10 || true
 
       - name: Fix Library ownership and show size
         if: ${{ !cancelled() }}
