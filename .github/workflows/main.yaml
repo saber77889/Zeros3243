@@ -1,0 +1,101 @@
+# Put this file in the MASK repo (second GitHub account) at:
+#   .github/workflows/build-android.yml
+#
+# Secrets to add in the MASK repo (Settings > Secrets and variables > Actions):
+#   PRIVATE_REPO        owner/repo of the real private repo (main account)
+#   PRIVATE_REPO_TOKEN  fine-grained PAT from the MAIN account, only that repo, Contents: read-only
+#   UNITY_LICENSE       full text of your Unity .ulf license file
+#   UNITY_EMAIL         Unity account email
+#   UNITY_PASSWORD      Unity account password
+#   ARTIFACT_PASSWORD   any long random password, used to encrypt the build output
+
+name: Build Android
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit of the private repo to build"
+        required: false
+        default: "main"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      UNITY_VERSION: 2020.3.42f1
+    steps:
+      - name: Mask repo name parts
+        env:
+          FULL: ${{ secrets.PRIVATE_REPO }}
+        run: |
+          echo "::add-mask::${FULL%%/*}"
+          echo "::add-mask::${FULL##*/}"
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: false
+          swap-storage: true
+
+      - name: Checkout private repo into neutral folder
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.PRIVATE_REPO }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ inputs.ref }}
+          path: src
+          lfs: true
+          fetch-depth: 1
+
+      - name: Cache Unity Library
+        uses: actions/cache@v4
+        with:
+          path: src/Library
+          key: Library-Android-${{ hashFiles('src/Assets/**', 'src/Packages/**', 'src/ProjectSettings/**') }}
+          restore-keys: |
+            Library-Android-
+
+      - name: Build Android (APK + OBBs)
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: src
+          unityVersion: ${{ env.UNITY_VERSION }}
+          targetPlatform: Android
+          androidExportType: androidPackage
+          buildName: app
+          buildsPath: build
+          # x86_64 and the split main/patch OBB come from ProjectSettings in the repo.
+          # If you sign the build, add androidKeystoreName / androidKeystoreBase64 /
+          # androidKeystorePass / androidKeyaliasName / androidKeyaliasPass here via secrets.
+
+      - name: Show what was built (names only)
+        run: ls -lh build/Android || ls -lhR build
+
+      - name: Encrypt output (public repo artifacts are downloadable by any GitHub user)
+        env:
+          PW: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          sudo apt-get install -y p7zip-full >/dev/null
+          7z a -t7z -mx=1 -mhe=on -p"$PW" output.7z ./build/Android/*
+
+      - name: Upload encrypted artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: output
+          path: output.7z
+          retention-days: 3
+          compression-level: 0
