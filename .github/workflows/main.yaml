@@ -1,3 +1,4 @@
+# Secrets to add in the MASK repo (Settings > Secrets and variables > Actions):
 #   PRIVATE_REPO        owner/repo of the real private repo (main account)
 #   PRIVATE_REPO_TOKEN  fine-grained PAT from the MAIN account, only that repo, Contents: read-only
 #   UNITY_LICENSE       full text of your Unity .ulf license file
@@ -52,8 +53,6 @@ jobs:
           sudo swapon /mnt/swapfile2
           free -h
           swapon --show
-          sudo sysctl -w vm.max_map_count=262144
-          sudo sysctl -w vm.overcommit_memory=1
 
       - name: Checkout private repo into neutral folder
         uses: actions/checkout@v4
@@ -80,20 +79,38 @@ jobs:
           echo "restored key: ${{ steps.library-cache.outputs.cache-matched-key }}"
           du -sh src/Library 2>/dev/null || echo "src/Library: not present (first run or cache miss)"
 
-      - name: Build Android (APK + OBBs)
-        uses: game-ci/unity-builder@v4
-        env:
-          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
-          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
-          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
-        with:
-          projectPath: src
-          unityVersion: ${{ env.UNITY_VERSION }}
-          targetPlatform: Android
-          androidExportType: androidPackage
-          buildName: app
-          buildsPath: build
-          dockerMemoryLimit: 14g
+      - name: Build Android (APK + OBBs) with explicit swap
+        run: |
+          docker run --rm \
+            --workdir /github/workspace \
+            --memory 12g \
+            --memory-swap 24g \
+            --shm-size 2g \
+            --cpus=4 \
+            --env UNITY_LICENSE="${{ secrets.UNITY_LICENSE }}" \
+            --env UNITY_EMAIL="${{ secrets.UNITY_EMAIL }}" \
+            --env UNITY_PASSWORD="${{ secrets.UNITY_PASSWORD }}" \
+            --env UNITY_VERSION="${{ env.UNITY_VERSION }}" \
+            --env PROJECT_PATH=src \
+            --env BUILD_TARGET=Android \
+            --env BUILD_NAME=app \
+            --env BUILD_PATH=build/Android \
+            --env BUILD_FILE=app.apk \
+            --env ANDROID_EXPORT_TYPE=androidPackage \
+            --env ANDROID_SYMBOL_TYPE=none \
+            --env VERSION=0.0.14 \
+            --env ANDROID_VERSION_CODE=14 \
+            --env GITHUB_WORKSPACE=/github/workspace \
+            --volume "${{ github.workspace }}:/github/workspace:z" \
+            --volume "${{ github.workspace }}/../_actions/game-ci/unity-builder/v4/dist/default-build-script:/UnityBuilderAction:z" \
+            --volume "${{ github.workspace }}/../_actions/game-ci/unity-builder/v4/dist/platforms/ubuntu/steps:/steps:z" \
+            --volume "${{ github.workspace }}/../_actions/game-ci/unity-builder/v4/dist/platforms/ubuntu/entrypoint.sh:/entrypoint.sh:z" \
+            --volume "${{ github.workspace }}/../_actions/game-ci/unity-builder/v4/dist/unity-config:/usr/share/unity3d/config/:z" \
+            --volume "${{ github.workspace }}/../_actions/game-ci/unity-builder/v4/dist/BlankProject:/BlankProject:z" \
+            --volume "/home/runner/work/_temp/_github_home:/root:z" \
+            --volume "/home/runner/work/_temp/_github_workflow:/github/workflow:z" \
+            unityci/editor:ubuntu-2020.3.42f1-android-3 \
+            /bin/bash -c /entrypoint.sh
 
       - name: If the build died, check whether the kernel killed it for memory
         if: failure()
