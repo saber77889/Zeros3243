@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: windows-2022
     timeout-minutes: 340
     env:
       UNITY_VERSION: 2020.3.42f1
@@ -33,29 +33,17 @@ jobs:
         env:
           FULL: ${{ secrets.PRIVATE_REPO }}
         run: |
-          echo "::add-mask::${FULL%%/*}"
-          echo "::add-mask::${FULL##*/}"
+          $parts = $env:FULL -split '/', 2
+          Write-Output "::add-mask::$($parts[0])"
+          Write-Output "::add-mask::$($parts[-1])"
 
-      - name: Free disk space
-        uses: jlumbroso/free-disk-space@main
-        with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: false
-          docker-images: false
-          swap-storage: false
-
-      - name: Add extra swap (Unity player build can peak far above 16 GB RAM)
+      - name: Show Windows runner resources
         run: |
-          df -h /mnt
-          sudo fallocate -l 16G /mnt/swapfile2
-          sudo chmod 600 /mnt/swapfile2
-          sudo mkswap /mnt/swapfile2
-          sudo swapon /mnt/swapfile2
-          free -h
-          swapon --show
+          Get-CimInstance Win32_OperatingSystem |
+            Select-Object TotalVisibleMemorySize, FreePhysicalMemory
+          Get-CimInstance Win32_PageFileUsage |
+            Select-Object Name, AllocatedBaseSize, CurrentUsage, PeakUsage
+          Get-PSDrive -PSProvider FileSystem
 
       - name: Checkout private repo into neutral folder
         uses: actions/checkout@v4
@@ -67,155 +55,101 @@ jobs:
           lfs: true
           fetch-depth: 1
 
-      # New: fetch game-ci/unity-builder so we can use its dist/ files directly.
-      # The runner's _actions cache is only populated when a step uses `uses:`,
-      # and we no longer do, so we must clone the action ourselves.
-      - name: Checkout game-ci/unity-builder (v4)
-        uses: actions/checkout@v4
-        with:
-          repository: game-ci/unity-builder
-          ref: v4
-          path: unity-builder-action
-
-      - name: Verify game-ci action files are present
-        run: |
-          set -e
-          for f in \
-            "${{ github.workspace }}/unity-builder-action/dist/platforms/ubuntu/entrypoint.sh" \
-            "${{ github.workspace }}/unity-builder-action/dist/default-build-script" \
-            "${{ github.workspace }}/unity-builder-action/dist/unity-config" \
-            "${{ github.workspace }}/unity-builder-action/dist/BlankProject"
-          do
-            test -e "$f" || { echo "Missing: $f"; exit 1; }
-          done
-          echo "All game-ci files present."
-          ls -la "${{ github.workspace }}/unity-builder-action/dist/platforms/ubuntu/"
-
       - name: Restore Unity Library cache
         id: library-cache
         uses: actions/cache/restore@v5
         with:
           path: src/Library
-          key: Library-Android-${{ env.UNITY_VERSION }}-${{ github.run_id }}
+          key: Library-Android-Windows-${{ env.UNITY_VERSION }}-${{ github.run_id }}
           restore-keys: |
-            Library-Android-${{ env.UNITY_VERSION }}-
+            Library-Android-Windows-${{ env.UNITY_VERSION }}-
 
       - name: Cache status
         run: |
           echo "cache hit (exact): ${{ steps.library-cache.outputs.cache-hit }}"
           echo "restored key: ${{ steps.library-cache.outputs.cache-matched-key }}"
-          du -sh src/Library 2>/dev/null || echo "src/Library: not present (first run or cache miss)"
+          if (Test-Path src/Library) {
+            Get-ChildItem src/Library -Force | Measure-Object
+          } else {
+            Write-Output "src/Library: not present (first run or cache miss)"
+          }
 
-      # ============================================================================
-      # Use the runner's host-managed memory and swap. A 12 GB container memory
-      # limit caused the kernel to OOM-kill Unity even while host memory and swap
-      # remained available.
-      # ============================================================================
-      - name: Build Android (APK + OBBs)
+      - name: Extract Unity serial
         env:
           UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+        run: |
+          $marker = '<DeveloperData Value="'
+          $start = $env:UNITY_LICENSE.IndexOf($marker)
+          if ($start -lt 0) { throw "UNITY_LICENSE is not a valid Unity .ulf license file." }
+          $valueStart = $start + $marker.Length
+          $end = $env:UNITY_LICENSE.IndexOf('"/>', $valueStart)
+          if ($end -lt 0) { throw "UNITY_LICENSE is not a valid Unity .ulf license file." }
+          $encoded = $env:UNITY_LICENSE.Substring($valueStart, $end - $valueStart)
+          $serial = [System.Text.Encoding]::Latin1.GetString(
+            [Convert]::FromBase64String($encoded)
+          ).Substring(4)
+          if ([string]::IsNullOrWhiteSpace($serial)) { throw "Failed to extract a Unity serial." }
+          Write-Output "::add-mask::$serial"
+          Add-Content -Path $env:GITHUB_ENV -Value "UNITY_SERIAL=$serial" -Encoding utf8
+
+      - name: Build Android on Windows
+        uses: game-ci/unity-builder@v4
+        with:
+          targetPlatform: Android
+          unityVersion: ${{ env.UNITY_VERSION }}
+          projectPath: src
+          buildName: app
+          buildsPath: build/Android
+          versioning: Custom
+          version: 0.0.${{ github.run_number }}
+          androidVersionCode: ${{ github.run_number }}
+          androidExportType: androidPackage
+          androidSymbolType: none
+          dockerCpuLimit: 4
+          dockerMemoryLimit: 16g
+        env:
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
-        run: |
-          UNITY_SERIAL="$(node -e '
-            const license = process.env.UNITY_LICENSE;
-            const marker = "<DeveloperData Value=\"";
-            const start = license?.indexOf(marker) ?? -1;
-            const valueStart = start + marker.length;
-            const end = license?.indexOf("\"/>", valueStart) ?? -1;
-            if (start < 0 || end < 0) {
-              console.error("UNITY_LICENSE is not a valid Unity .ulf license file.");
-              process.exit(1);
-            }
-            process.stdout.write(
-              Buffer.from(license.slice(valueStart, end), "base64")
-                .toString("binary")
-                .slice(4)
-            );
-          ')"
-          test -n "$UNITY_SERIAL" || { echo "Failed to extract a Unity serial from UNITY_LICENSE."; exit 1; }
-          echo "::add-mask::$UNITY_SERIAL"
 
-          docker run --rm \
-            --workdir /github/workspace \
-            --shm-size 2g \
-            --cpus=4 \
-            --env UNITY_SERIAL="$UNITY_SERIAL" \
-            --env UNITY_EMAIL="$UNITY_EMAIL" \
-            --env UNITY_PASSWORD="$UNITY_PASSWORD" \
-            --env SKIP_ACTIVATION=false \
-            --env UNITY_VERSION="${{ env.UNITY_VERSION }}" \
-            --env PROJECT_PATH=src \
-            --env BUILD_TARGET=Android \
-            --env BUILD_NAME=app \
-            --env BUILD_PATH=build/Android \
-            --env BUILD_FILE=app.apk \
-            --env MANUAL_EXIT=false \
-            --env ENABLE_GPU=false \
-            --env VERSION="0.0.${{ github.run_number }}" \
-            --env ANDROID_VERSION_CODE="${{ github.run_number }}" \
-            --env ANDROID_EXPORT_TYPE=androidPackage \
-            --env ANDROID_SYMBOL_TYPE=none \
-            --env RUN_AS_HOST_USER=false \
-            --env GITHUB_REF="${{ github.ref }}" \
-            --env GITHUB_SHA="${{ github.sha }}" \
-            --env GITHUB_REPOSITORY="${{ github.repository }}" \
-            --env GITHUB_ACTOR="${{ github.actor }}" \
-            --env GITHUB_WORKFLOW="${{ github.workflow }}" \
-            --env GITHUB_EVENT_NAME="${{ github.event_name }}" \
-            --env GITHUB_ACTION=__game-ci_unity-builder \
-            --env GITHUB_EVENT_PATH=/github/workflow/event.json \
-            --env RUNNER_OS=Linux \
-            --env RUNNER_TOOL_CACHE=/opt/hostedtoolcache \
-            --env RUNNER_TEMP=/home/runner/work/_temp \
-            --env RUNNER_WORKSPACE="${{ runner.workspace }}" \
-            --env GITHUB_WORKSPACE=/github/workspace \
-            --volume "${{ github.workspace }}:/github/workspace:z" \
-            --volume "${{ github.workspace }}/unity-builder-action/dist/default-build-script:/UnityBuilderAction:z" \
-            --volume "${{ github.workspace }}/unity-builder-action/dist/platforms/ubuntu/steps:/steps:z" \
-            --volume "${{ github.workspace }}/unity-builder-action/dist/platforms/ubuntu/entrypoint.sh:/entrypoint.sh:z" \
-            --volume "${{ github.workspace }}/unity-builder-action/dist/unity-config:/usr/share/unity3d/config/:z" \
-            --volume "${{ github.workspace }}/unity-builder-action/dist/BlankProject:/BlankProject:z" \
-            --volume "/home/runner/work/_temp/_github_home:/root:z" \
-            --volume "/home/runner/work/_temp/_github_workflow:/github/workflow:z" \
-            unityci/editor:ubuntu-2020.3.42f1-android-3 \
-            /bin/bash -c /entrypoint.sh
-
-      - name: If the build died, check whether the kernel killed it for memory
+      - name: If the build failed, inspect Windows memory diagnostics
         if: failure()
         run: |
-          free -h
-          sudo dmesg 2>/dev/null | grep -i -E "out of memory|killed process" | tail -n 10 || true
-
-      - name: Fix Library ownership and show size
-        if: ${{ !cancelled() }}
-        run: |
-          sudo chown -R "$USER" src/Library || true
-          du -sh src/Library || true
+          Get-CimInstance Win32_OperatingSystem |
+            Select-Object TotalVisibleMemorySize, FreePhysicalMemory
+          Get-CimInstance Win32_PageFileUsage |
+            Select-Object Name, AllocatedBaseSize, CurrentUsage, PeakUsage
+          Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 2004 } -MaxEvents 5 `
+            -ErrorAction SilentlyContinue |
+            Select-Object TimeCreated, Id, Message
 
       - name: Save Unity Library cache
         if: ${{ !cancelled() }}
         uses: actions/cache/save@v5
         with:
           path: src/Library
-          key: Library-Android-${{ env.UNITY_VERSION }}-${{ github.run_id }}
+          key: Library-Android-Windows-${{ env.UNITY_VERSION }}-${{ github.run_id }}
 
       - name: Show what was built (names only)
-        run: ls -lh build/Android || ls -lhR build
+        run: Get-ChildItem build/Android -File | Select-Object Name, Length
 
       - name: Encrypt and split output (parts under 2 GB, the Release file limit)
         env:
           PW: ${{ secrets.ARTIFACT_PASSWORD }}
         run: |
-          sudo apt-get install -y p7zip-full >/dev/null
-          mkdir -p parts
-          7z a -t7z -mx=1 -mhe=on -v1900m -p"$PW" parts/output.7z ./build/Android/*
-          ls -lh parts
+          New-Item -ItemType Directory -Force -Path parts | Out-Null
+          $buildFiles = @(Get-ChildItem build/Android -File | ForEach-Object FullName)
+          if ($buildFiles.Count -eq 0) { throw "No build files found in build/Android." }
+          7z a -t7z -mx=1 -mhe=on -v1900m "-p$env:PW" parts/output.7z @buildFiles
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem parts -File | Select-Object Name, Length
 
       - name: Publish encrypted parts as a Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "build-${{ github.run_number }}" parts/* \
-            --title "build-${{ github.run_number }}" \
+          $parts = @(Get-ChildItem parts -File | ForEach-Object FullName)
+          if ($parts.Count -eq 0) { throw "No encrypted output parts found." }
+          gh release create "build-${{ github.run_number }}" @parts `
+            --title "build-${{ github.run_number }}" `
             --notes "Encrypted build. Download all parts, then open output.7z.001 with 7-Zip."
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
