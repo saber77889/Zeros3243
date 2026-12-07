@@ -1,0 +1,412 @@
+# Put this file in the MASK repo at: .github/workflows/diagnose-android.yml
+# Uses the same secrets as build-android.yml (PRIVATE_REPO, PRIVATE_REPO_TOKEN,
+# UNITY_LICENSE, UNITY_EMAIL, UNITY_PASSWORD, ARTIFACT_PASSWORD).
+#
+# What it does, in order (every step is continue-on-error, so the run always finishes):
+#   0. Checkout with core.autocrlf=false (the Windows runner default is true, which can
+#      corrupt binary files). Earlier failed runs are your control group.
+#   1. Integrity report of the checkout: counts, sizes, SHA256 of the 20 largest assets (no names).
+#   2. E1: full build, same settings as before, with autocrlf off.
+#   3. E2: scene bisect. Builds each chosen scene alone (up to 4 slots), only if E1 failed
+#      (or run_all = true). A scene that crashes with the 54 GB allocation is a suspect.
+#   4. Writes a summary of every step outcome, then uploads two ENCRYPTED artifacts:
+#        diagnostics-enc  = my own reports (integrity, hashes, outcomes)
+#        console-log-enc  = the full raw job log, including all Unity output
+#      Decrypt with 7-Zip using ARTIFACT_PASSWORD.
+
+name: Diagnose Android
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit of the private repo"
+        required: false
+        default: "main"
+      run_all:
+        description: "Run the scene bisect even if the full build (E1) succeeds"
+        type: boolean
+        default: false
+      scene_slots:
+        description: "Scene indexes (0-based, from Build Settings order) to build alone, max 4"
+        required: false
+        default: "0,1,2,3"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  diagnose:
+    name: diagnose
+    runs-on: windows-2022
+    timeout-minutes: 355
+    env:
+      UNITY_VERSION: 2020.3.42f1
+      SLOTS: ${{ inputs.scene_slots }}
+    steps:
+      - name: Mask repo name parts
+        continue-on-error: true
+        env:
+          FULL: ${{ secrets.PRIVATE_REPO }}
+        run: |
+          $parts = $env:FULL -split '/', 2
+          Write-Output "::add-mask::$($parts[0])"
+          Write-Output "::add-mask::$($parts[-1])"
+
+      - name: Prepare logs folder and runner info
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force -Path logs | Out-Null
+          Get-CimInstance Win32_OperatingSystem |
+            Select-Object TotalVisibleMemorySize, FreePhysicalMemory | Out-File logs/runner.txt -Append -Encoding utf8
+          Get-CimInstance Win32_PageFileUsage |
+            Select-Object Name, AllocatedBaseSize, CurrentUsage | Out-File logs/runner.txt -Append -Encoding utf8
+          Get-PSDrive -PSProvider FileSystem | Out-File logs/runner.txt -Append -Encoding utf8
+          git config --system --list | Out-File logs/runner.txt -Append -Encoding utf8
+
+      - name: Git settings (no line-ending conversion)
+        continue-on-error: true
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - name: Checkout private repo into neutral folder
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.PRIVATE_REPO }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ inputs.ref }}
+          path: src
+          lfs: true
+          fetch-depth: 1
+
+      - name: Checkout integrity report (counts and hashes only, no names)
+        id: integrity
+        continue-on-error: true
+        run: |
+          $o = 'logs/integrity.txt'
+          "effective core.autocrlf: $(git -C src config --get core.autocrlf)" | Out-File $o -Append -Encoding utf8
+          "git status entries (expect 0): $((git -C src status --porcelain | Measure-Object).Count)" | Out-File $o -Append -Encoding utf8
+          $files = @(Get-ChildItem src/Assets -Recurse -File -Force)
+          "asset files: $($files.Count)" | Out-File $o -Append -Encoding utf8
+          "zero-byte files: $(@($files | Where-Object Length -eq 0).Count)" | Out-File $o -Append -Encoding utf8
+          "files over 1 GB: $(@($files | Where-Object Length -gt 1GB).Count)" | Out-File $o -Append -Encoding utf8
+          $ptr = 0
+          foreach ($f in ($files | Where-Object { $_.Length -gt 0 -and $_.Length -lt 200 })) {
+            if ((Get-Content $f.FullName -TotalCount 1 -ErrorAction SilentlyContinue) -like 'version https://git-lfs*') { $ptr++ }
+          }
+          "LFS pointer files (expect 0): $ptr" | Out-File $o -Append -Encoding utf8
+          "--- 20 largest: size sha256 ---" | Out-File $o -Append -Encoding utf8
+          $files | Sort-Object Length -Descending | Select-Object -First 20 | ForEach-Object {
+            "{0} {1}" -f $_.Length, (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+          } | Out-File $o -Append -Encoding utf8
+
+      - name: Restore Unity Library cache
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: src/Library
+          key: Library-Android-Windows-${{ env.UNITY_VERSION }}-${{ github.run_id }}
+          restore-keys: |
+            Library-Android-Windows-${{ env.UNITY_VERSION }}-
+
+      - name: Extract Unity serial
+        continue-on-error: true
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+        run: |
+          $marker = '<DeveloperData Value="'
+          $start = $env:UNITY_LICENSE.IndexOf($marker)
+          if ($start -lt 0) { throw "UNITY_LICENSE is not a valid Unity .ulf license file." }
+          $valueStart = $start + $marker.Length
+          $end = $env:UNITY_LICENSE.IndexOf('"/>', $valueStart)
+          if ($end -lt 0) { throw "UNITY_LICENSE is not a valid Unity .ulf license file." }
+          $encoded = $env:UNITY_LICENSE.Substring($valueStart, $end - $valueStart)
+          $serial = [System.Text.Encoding]::Latin1.GetString([Convert]::FromBase64String($encoded)).Substring(4)
+          if ([string]::IsNullOrWhiteSpace($serial)) { throw "Failed to extract a Unity serial." }
+          Write-Output "::add-mask::$serial"
+          Add-Content -Path $env:GITHUB_ENV -Value "UNITY_SERIAL=$serial" -Encoding utf8
+
+      # ---------------- E1: full build, autocrlf off ----------------
+      - name: "E1: full build (autocrlf off)"
+        id: e1
+        continue-on-error: true
+        timeout-minutes: 90
+        uses: game-ci/unity-builder@v4
+        with:
+          targetPlatform: Android
+          unityVersion: ${{ env.UNITY_VERSION }}
+          projectPath: src
+          buildName: app
+          buildsPath: build/E1
+          versioning: Custom
+          version: 0.0.${{ github.run_number }}
+          androidVersionCode: ${{ github.run_number }}
+          androidExportType: androidPackage
+          androidSymbolType: none
+          dockerCpuLimit: 4
+          dockerMemoryLimit: 12g
+        env:
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+
+      # ---------------- E2: scene bisect ----------------
+      - name: Write scene helper script
+        continue-on-error: true
+        run: |
+          @'
+          param([int]$Index = -1, [switch]$Count)
+          $orig = Join-Path $env:RUNNER_TEMP 'EditorBuildSettings.orig'
+          $target = 'src/ProjectSettings/EditorBuildSettings.asset'
+          if (-not (Test-Path $orig)) { Copy-Item $target $orig }
+          $text = [IO.File]::ReadAllText($orig)
+          $rx = [regex]'(?m)^  - enabled: [01]\r?\n    path: [^\r\n]*\r?\n    guid: [0-9a-f]+(\r?\n|$)'
+          $ms = $rx.Matches($text)
+          if ($Count) { $ms.Count; return }
+          $first = $ms[0]; $last = $ms[$ms.Count - 1]
+          $chosen = $ms[$Index].Value -replace 'enabled: [01]', 'enabled: 1'
+          if (-not $chosen.EndsWith("`n")) { $chosen += "`n" }
+          $new = $text.Substring(0, $first.Index) + $chosen + $text.Substring($last.Index + $last.Length)
+          [IO.File]::WriteAllText($target, $new, (New-Object Text.UTF8Encoding $false))
+          '@ | Set-Content -Path "$env:RUNNER_TEMP\scene.ps1" -Encoding utf8
+
+      - name: Count scenes in Build Settings
+        id: scenes
+        if: ${{ always() && (inputs.run_all || steps.e1.outcome != 'success') }}
+        continue-on-error: true
+        run: |
+          $n = & "$env:RUNNER_TEMP\scene.ps1" -Count
+          "scenes in build settings: $n" | Out-File logs/experiments.txt -Append -Encoding utf8
+          "count=$n" >> $env:GITHUB_OUTPUT
+
+      # ----- slot 0 -----
+      - name: "E2 slot 1: pick scene"
+        id: p1
+        if: ${{ always() && steps.scenes.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          Remove-Item build -Recurse -Force -ErrorAction SilentlyContinue
+          $list = @($env:SLOTS -split ',' | ForEach-Object { $_.Trim() })
+          $idx = if ($list.Count -gt 0) { $list[0] } else { '' }
+          $n = [int]'${{ steps.scenes.outputs.count }}'
+          if ($idx -match '^\d+$' -and [int]$idx -lt $n) {
+            & "$env:RUNNER_TEMP\scene.ps1" -Index ([int]$idx)
+            "slot 1 = scene index $idx" | Out-File logs/experiments.txt -Append -Encoding utf8
+            "ok=true" >> $env:GITHUB_OUTPUT
+          } else { "ok=false" >> $env:GITHUB_OUTPUT }
+      - name: "E2 slot 1: build"
+        id: s1
+        if: ${{ always() && steps.p1.outputs.ok == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 45
+        uses: game-ci/unity-builder@v4
+        with:
+          targetPlatform: Android
+          unityVersion: ${{ env.UNITY_VERSION }}
+          projectPath: src
+          buildName: app
+          buildsPath: build/S1
+          versioning: Custom
+          version: 0.0.${{ github.run_number }}
+          androidVersionCode: ${{ github.run_number }}
+          androidExportType: androidPackage
+          androidSymbolType: none
+          dockerCpuLimit: 4
+          dockerMemoryLimit: 12g
+        env:
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+
+      # ----- slot 1 -----
+      - name: "E2 slot 2: pick scene"
+        id: p2
+        if: ${{ always() && steps.scenes.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          Remove-Item build -Recurse -Force -ErrorAction SilentlyContinue
+          $list = @($env:SLOTS -split ',' | ForEach-Object { $_.Trim() })
+          $idx = if ($list.Count -gt 1) { $list[1] } else { '' }
+          $n = [int]'${{ steps.scenes.outputs.count }}'
+          if ($idx -match '^\d+$' -and [int]$idx -lt $n) {
+            & "$env:RUNNER_TEMP\scene.ps1" -Index ([int]$idx)
+            "slot 2 = scene index $idx" | Out-File logs/experiments.txt -Append -Encoding utf8
+            "ok=true" >> $env:GITHUB_OUTPUT
+          } else { "ok=false" >> $env:GITHUB_OUTPUT }
+      - name: "E2 slot 2: build"
+        id: s2
+        if: ${{ always() && steps.p2.outputs.ok == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 45
+        uses: game-ci/unity-builder@v4
+        with:
+          targetPlatform: Android
+          unityVersion: ${{ env.UNITY_VERSION }}
+          projectPath: src
+          buildName: app
+          buildsPath: build/S2
+          versioning: Custom
+          version: 0.0.${{ github.run_number }}
+          androidVersionCode: ${{ github.run_number }}
+          androidExportType: androidPackage
+          androidSymbolType: none
+          dockerCpuLimit: 4
+          dockerMemoryLimit: 12g
+        env:
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+
+      # ----- slot 2 -----
+      - name: "E2 slot 3: pick scene"
+        id: p3
+        if: ${{ always() && steps.scenes.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          Remove-Item build -Recurse -Force -ErrorAction SilentlyContinue
+          $list = @($env:SLOTS -split ',' | ForEach-Object { $_.Trim() })
+          $idx = if ($list.Count -gt 2) { $list[2] } else { '' }
+          $n = [int]'${{ steps.scenes.outputs.count }}'
+          if ($idx -match '^\d+$' -and [int]$idx -lt $n) {
+            & "$env:RUNNER_TEMP\scene.ps1" -Index ([int]$idx)
+            "slot 3 = scene index $idx" | Out-File logs/experiments.txt -Append -Encoding utf8
+            "ok=true" >> $env:GITHUB_OUTPUT
+          } else { "ok=false" >> $env:GITHUB_OUTPUT }
+      - name: "E2 slot 3: build"
+        id: s3
+        if: ${{ always() && steps.p3.outputs.ok == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 45
+        uses: game-ci/unity-builder@v4
+        with:
+          targetPlatform: Android
+          unityVersion: ${{ env.UNITY_VERSION }}
+          projectPath: src
+          buildName: app
+          buildsPath: build/S3
+          versioning: Custom
+          version: 0.0.${{ github.run_number }}
+          androidVersionCode: ${{ github.run_number }}
+          androidExportType: androidPackage
+          androidSymbolType: none
+          dockerCpuLimit: 4
+          dockerMemoryLimit: 12g
+        env:
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+
+      # ----- slot 3 -----
+      - name: "E2 slot 4: pick scene"
+        id: p4
+        if: ${{ always() && steps.scenes.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          Remove-Item build -Recurse -Force -ErrorAction SilentlyContinue
+          $list = @($env:SLOTS -split ',' | ForEach-Object { $_.Trim() })
+          $idx = if ($list.Count -gt 3) { $list[3] } else { '' }
+          $n = [int]'${{ steps.scenes.outputs.count }}'
+          if ($idx -match '^\d+$' -and [int]$idx -lt $n) {
+            & "$env:RUNNER_TEMP\scene.ps1" -Index ([int]$idx)
+            "slot 4 = scene index $idx" | Out-File logs/experiments.txt -Append -Encoding utf8
+            "ok=true" >> $env:GITHUB_OUTPUT
+          } else { "ok=false" >> $env:GITHUB_OUTPUT }
+      - name: "E2 slot 4: build"
+        id: s4
+        if: ${{ always() && steps.p4.outputs.ok == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 45
+        uses: game-ci/unity-builder@v4
+        with:
+          targetPlatform: Android
+          unityVersion: ${{ env.UNITY_VERSION }}
+          projectPath: src
+          buildName: app
+          buildsPath: build/S4
+          versioning: Custom
+          version: 0.0.${{ github.run_number }}
+          androidVersionCode: ${{ github.run_number }}
+          androidExportType: androidPackage
+          androidSymbolType: none
+          dockerCpuLimit: 4
+          dockerMemoryLimit: 12g
+        env:
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+
+      # ---------------- wrap up ----------------
+      - name: Save Unity Library cache
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: src/Library
+          key: Library-Android-Windows-${{ env.UNITY_VERSION }}-${{ github.run_id }}
+
+      - name: Write outcome summary
+        if: ${{ always() }}
+        continue-on-error: true
+        run: |
+          $lines = @(
+            "checkout:  ${{ steps.checkout.outcome }}",
+            "integrity: ${{ steps.integrity.outcome }}",
+            "E1 full build: ${{ steps.e1.outcome }}",
+            "scene count step: ${{ steps.scenes.outcome }} (count=${{ steps.scenes.outputs.count }})",
+            "E2 slot 1: pick=${{ steps.p1.outputs.ok }} build=${{ steps.s1.outcome }}",
+            "E2 slot 2: pick=${{ steps.p2.outputs.ok }} build=${{ steps.s2.outcome }}",
+            "E2 slot 3: pick=${{ steps.p3.outputs.ok }} build=${{ steps.s3.outcome }}",
+            "E2 slot 4: pick=${{ steps.p4.outputs.ok }} build=${{ steps.s4.outcome }}"
+          )
+          $lines | Out-File logs/summary.txt -Encoding utf8
+          $lines | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Encrypt diagnostics
+        if: ${{ always() }}
+        continue-on-error: true
+        env:
+          PW: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          7z a -t7z -mx=1 -mhe=on "-p$env:PW" diagnostics.7z logs/*
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload diagnostics (encrypted)
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostics-enc
+          path: diagnostics.7z
+          retention-days: 7
+
+  collect-console-log:
+    name: collect-console-log
+    needs: diagnose
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Fetch raw job log and encrypt it
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          PW: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          job_id=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" --jq '.jobs[] | select(.name=="diagnose") | .id')
+          for i in 1 2 3; do
+            gh api "repos/$REPO/actions/jobs/$job_id/logs" > console.log && [ -s console.log ] && break
+            sleep 15
+          done
+          ls -l console.log
+          7z a -t7z -mx=3 -mhe=on "-p$PW" console-log.7z console.log
+      - name: Upload console log (encrypted)
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: console-log-enc
+          path: console-log.7z
+          retention-days: 7
