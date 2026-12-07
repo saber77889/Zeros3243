@@ -18,14 +18,22 @@ jobs:
     env:
       UNITY_VERSION: 2020.3.42f1
       UNITY_CHANGESET: 7ade1201f527
+
     steps:
       - name: Mask repo name parts
         env:
           FULL: ${{ secrets.PRIVATE_REPO }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:FULL)) {
+            throw "PRIVATE_REPO secret is empty. Expected owner/repository."
+          }
+
           $parts = $env:FULL -split '/', 2
-          Write-Output "::add-mask::$($parts[0])"
-          Write-Output "::add-mask::$($parts[-1])"
+          foreach ($part in $parts) {
+            if (-not [string]::IsNullOrWhiteSpace($part)) {
+              Write-Output "::add-mask::$part"
+            }
+          }
 
       - name: Show Windows runner resources
         run: |
@@ -59,6 +67,27 @@ jobs:
           lfs: true
           fetch-depth: 1
 
+      - name: Validate Unity project version file
+        run: |
+          $versionFile = "src/ProjectSettings/ProjectVersion.txt"
+          if (-not (Test-Path $versionFile -PathType Leaf)) {
+            throw "Unity version file not found: $versionFile"
+          }
+
+          $contents = Get-Content $versionFile -Raw
+          $expectedVersion = "m_EditorVersion: $env:UNITY_VERSION"
+          $expectedChangeset = "m_EditorVersionWithRevision: $env:UNITY_VERSION ($env:UNITY_CHANGESET)"
+
+          if ($contents -notmatch [regex]::Escape($expectedVersion)) {
+            throw "ProjectVersion.txt does not match UNITY_VERSION=$env:UNITY_VERSION. Update the workflow variables or the project version file."
+          }
+
+          if ($contents -notmatch [regex]::Escape($expectedChangeset)) {
+            Write-Warning "ProjectVersion.txt does not contain the expected changeset $env:UNITY_CHANGESET. The setup step will still use the explicitly pinned version and changeset."
+          }
+
+          Get-Content $versionFile
+
       - name: Restore Unity Library cache
         id: library-cache
         uses: actions/cache/restore@v5
@@ -70,11 +99,13 @@ jobs:
 
       - name: Cache status
         run: |
-          echo "cache hit (exact): ${{ steps.library-cache.outputs.cache-hit }}"
-          echo "restored key: ${{ steps.library-cache.outputs.cache-matched-key }}"
+          Write-Output "cache hit (exact): ${{ steps.library-cache.outputs.cache-hit }}"
+          Write-Output "restored key: ${{ steps.library-cache.outputs.cache-matched-key }}"
+
           if (Test-Path src/Library) {
             Get-ChildItem src/Library -Force | Measure-Object
-          } else {
+          }
+          else {
             Write-Output "src/Library: not present (first run or cache miss)"
           }
 
@@ -82,34 +113,73 @@ jobs:
         env:
           UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
         run: |
-          $marker = '<DeveloperData Value="'
-          $start = $env:UNITY_LICENSE.IndexOf($marker)
-          if ($start -lt 0) { throw "UNITY_LICENSE is not a valid Unity .ulf license file." }
-          $valueStart = $start + $marker.Length
-          $end = $env:UNITY_LICENSE.IndexOf('"/>', $valueStart)
-          if ($end -lt 0) { throw "UNITY_LICENSE is not a valid Unity .ulf license file." }
-          $encoded = $env:UNITY_LICENSE.Substring($valueStart, $end - $valueStart)
-          $serial = [System.Text.Encoding]::Latin1.GetString(
-            [Convert]::FromBase64String($encoded)
-          ).Substring(4)
-          if ([string]::IsNullOrWhiteSpace($serial)) { throw "Failed to extract a Unity serial." }
+          if ([string]::IsNullOrWhiteSpace($env:UNITY_LICENSE)) {
+            throw "UNITY_LICENSE secret is empty. Provide the Unity .ulf license content."
+          }
+
+          $match = [regex]::Match(
+            $env:UNITY_LICENSE,
+            '<DeveloperData\s+Value="([^"]+)"'
+          )
+
+          if (-not $match.Success) {
+            throw "UNITY_LICENSE is not a valid Unity .ulf license file: DeveloperData was not found."
+          }
+
+          try {
+            $decoded = [System.Text.Encoding]::Latin1.GetString(
+              [Convert]::FromBase64String($match.Groups[1].Value)
+            )
+          }
+          catch {
+            throw "The DeveloperData value in UNITY_LICENSE is not valid Base64."
+          }
+
+          if ($decoded.Length -le 4) {
+            throw "Failed to extract a Unity serial from UNITY_LICENSE."
+          }
+
+          $serial = $decoded.Substring(4).Trim()
+          if ([string]::IsNullOrWhiteSpace($serial)) {
+            throw "The extracted Unity serial is empty."
+          }
+
           Write-Output "::add-mask::$serial"
           Add-Content -Path $env:GITHUB_ENV -Value "UNITY_SERIAL=$serial" -Encoding utf8
 
       - name: Install Unity editor with Android support
-        uses: RageAgainstThePixel/unity-setup@v1
+        id: unity-setup
+        uses: RageAgainstThePixel/unity-setup@v3
         with:
+          version-file: src/ProjectSettings/ProjectVersion.txt
           unity-version: ${{ env.UNITY_VERSION }} (${{ env.UNITY_CHANGESET }})
+          architecture: x86_64
           build-targets: Android
           modules: android-open-jdk, android-sdk-ndk-tools
+          cache-installation: true
+          allow-security-alert: true
 
       - name: Locate Unity.exe
         run: |
           $p = $env:UNITY_EDITOR_PATH
-          if (-not $p) { throw "UNITY_EDITOR_PATH was not set by the setup action." }
-          $candidates = @($p, (Join-Path $p 'Unity.exe'), (Join-Path $p 'Editor\Unity.exe'))
-          $exe = $candidates | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
-          if (-not $exe) { throw "Could not find Unity.exe from UNITY_EDITOR_PATH=$p" }
+          if (-not $p) {
+            throw "UNITY_EDITOR_PATH was not set by unity-setup."
+          }
+
+          $candidates = @(
+            $p,
+            (Join-Path $p 'Unity.exe'),
+            (Join-Path $p 'Editor\Unity.exe')
+          )
+
+          $exe = $candidates |
+            Where-Object { Test-Path $_ -PathType Leaf } |
+            Select-Object -First 1
+
+          if (-not $exe) {
+            throw "Could not find Unity.exe from UNITY_EDITOR_PATH=$p"
+          }
+
           Write-Output "Unity found: $exe"
           Add-Content -Path $env:GITHUB_ENV -Value "UNITY_EXE=$exe" -Encoding utf8
 
@@ -118,27 +188,45 @@ jobs:
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:UNITY_EMAIL)) {
+            throw "UNITY_EMAIL secret is empty."
+          }
+          if ([string]::IsNullOrWhiteSpace($env:UNITY_PASSWORD)) {
+            throw "UNITY_PASSWORD secret is empty."
+          }
+          if ([string]::IsNullOrWhiteSpace($env:UNITY_SERIAL)) {
+            throw "UNITY_SERIAL was not extracted. Check the UNITY_LICENSE secret."
+          }
+
           $log = Join-Path (Get-Location).Path 'activation.log'
-          $unityArgs = @(
-            '-quit', '-batchmode', '-nographics',
-            '-serial', $env:UNITY_SERIAL,
-            '-username', "`"$($env:UNITY_EMAIL)`"",
-            '-password', "`"$($env:UNITY_PASSWORD)`"",
-            '-logFile', "`"$log`""
-          )
-          $proc = Start-Process -FilePath $env:UNITY_EXE -ArgumentList $unityArgs -Wait -PassThru
-          Write-Output "Activation exit code: $($proc.ExitCode)"
+
+          & $env:UNITY_EXE `
+            -quit `
+            -batchmode `
+            -nographics `
+            -serial $env:UNITY_SERIAL `
+            -username $env:UNITY_EMAIL `
+            -password $env:UNITY_PASSWORD `
+            -logFile $log
+
+          $activationExitCode = $LASTEXITCODE
+          Write-Output "Activation exit code: $activationExitCode"
+
           if (Test-Path $log) {
             Select-String -Path $log -Pattern 'licens|activat|error' |
               Select-Object -Last 15 |
               ForEach-Object { $_.Line -replace [regex]::Escape($env:UNITY_SERIAL), '***' }
           }
-          if ($proc.ExitCode -ne 0) { throw "Unity license activation failed." }
+
+          if ($activationExitCode -ne 0) {
+            throw "Unity license activation failed. Check activation.log."
+          }
 
       - name: Write CI build method
         run: |
           $dir = "src/Assets/Editor"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
+
           @'
           using System;
           using System.Linq;
@@ -149,9 +237,24 @@ jobs:
           {
               public static void Build()
               {
-                  var scenes = EditorBuildSettings.scenes.Where(s => s.enabled).Select(s => s.path).ToArray();
+                  var scenes = EditorBuildSettings.scenes
+                      .Where(s => s.enabled)
+                      .Select(s => s.path)
+                      .ToArray();
+
                   var output = Environment.GetEnvironmentVariable("CI_BUILD_OUTPUT");
+                  if (string.IsNullOrWhiteSpace(output))
+                  {
+                      throw new Exception("CI_BUILD_OUTPUT environment variable is empty.");
+                  }
+
+                  if (scenes.Length == 0)
+                  {
+                      throw new Exception("No enabled scenes were found in EditorBuildSettings.");
+                  }
+
                   EditorUserBuildSettings.buildAppBundle = false;
+
                   var options = new BuildPlayerOptions
                   {
                       scenes = scenes,
@@ -160,47 +263,83 @@ jobs:
                       targetGroup = BuildTargetGroup.Android,
                       options = BuildOptions.None
                   };
+
                   var report = BuildPipeline.BuildPlayer(options);
-                  Console.WriteLine("Build result: " + report.summary.result + ", size: " + report.summary.totalSize);
-                  EditorApplication.Exit(report.summary.result == BuildResult.Succeeded ? 0 : 2);
+                  Console.WriteLine(
+                      "Build result: " + report.summary.result +
+                      ", size: " + report.summary.totalSize
+                  );
+
+                  EditorApplication.Exit(
+                      report.summary.result == BuildResult.Succeeded ? 0 : 2
+                  );
               }
           }
           '@ | Set-Content -Path "$dir/CiAndroidBuild.cs" -Encoding utf8
 
-      - name: Build Android with Unity (memory sampled every 30 s)
+      - name: Build Android with Unity (memory sampled every 30 seconds)
         run: |
           New-Item -ItemType Directory -Force -Path build/Android | Out-Null
+
           $here = (Get-Location).Path
           $env:CI_BUILD_OUTPUT = Join-Path $here 'build\Android\app.apk'
           $env:MEM_LOG = Join-Path $here 'mem.csv'
           "minute,free_ram_mb,commit_used_mb,unity_ws_mb" | Set-Content $env:MEM_LOG
 
-          $mon = Start-Job -ScriptBlock {
+          $mon = Start-Job -ArgumentList $env:MEM_LOG -ScriptBlock {
+            param($memoryLogPath)
             $t0 = Get-Date
+
             while ($true) {
               $os = Get-CimInstance Win32_OperatingSystem
-              $u = (Get-Process -Name Unity -ErrorAction SilentlyContinue | Measure-Object WorkingSet64 -Sum).Sum
-              $line = "{0},{1},{2},{3}" -f [int]((Get-Date) - $t0).TotalMinutes,
-                [int]($os.FreePhysicalMemory / 1KB),
-                [int](($os.TotalVirtualMemorySize - $os.FreeVirtualMemory) / 1KB),
-                [int]($u / 1MB)
-              Add-Content -Path $env:MEM_LOG -Value $line
+              $unityProcesses = Get-Process -Name Unity -ErrorAction SilentlyContinue
+              $unityWorkingSet = ($unityProcesses | Measure-Object WorkingSet64 -Sum).Sum
+
+              $line = "{0},{1},{2},{3}" -f `
+                [int]((Get-Date) - $t0).TotalMinutes, `
+                [int]($os.FreePhysicalMemory / 1KB), `
+                [int](($os.TotalVirtualMemorySize - $os.FreeVirtualMemory) / 1KB), `
+                [int]($unityWorkingSet / 1MB)
+
+              Add-Content -Path $memoryLogPath -Value $line
               Start-Sleep -Seconds 30
             }
           }
 
-          $project = (Resolve-Path src).Path
-          $unityArgs = @(
-            '-batchmode', '-nographics', '-quit',
-            '-projectPath', "`"$project`"",
-            '-buildTarget', 'Android',
-            '-executeMethod', 'CiAndroidBuild.Build',
-            '-logFile', "`"$here\unity-build.log`""
-          )
-          $proc = Start-Process -FilePath $env:UNITY_EXE -ArgumentList $unityArgs -Wait -PassThru
-          Stop-Job $mon -ErrorAction SilentlyContinue
-          Write-Output "Unity exit code: $($proc.ExitCode)"
-          if ($proc.ExitCode -ne 0) { exit $proc.ExitCode }
+          $unityExitCode = 1
+          try {
+            $project = (Resolve-Path src).Path
+            $unityLog = Join-Path $here 'unity-build.log'
+
+            $unityArgs = @(
+              '-batchmode',
+              '-nographics',
+              '-quit',
+              '-projectPath', $project,
+              '-buildTarget', 'Android',
+              '-executeMethod', 'CiAndroidBuild.Build',
+              '-logFile', $unityLog
+            )
+
+            & $env:UNITY_EXE @unityArgs
+            $unityExitCode = $LASTEXITCODE
+          }
+          finally {
+            Stop-Job -Job $mon -ErrorAction SilentlyContinue
+            Receive-Job -Job $mon -ErrorAction SilentlyContinue | Out-Null
+            Remove-Job -Job $mon -Force -ErrorAction SilentlyContinue
+          }
+
+          Write-Output "Unity exit code: $unityExitCode"
+          if ($unityExitCode -ne 0) {
+            throw "Unity Android build failed with exit code $unityExitCode. See unity-build.log."
+          }
+
+          if (-not (Test-Path $env:CI_BUILD_OUTPUT -PathType Leaf)) {
+            throw "Unity returned success but the APK was not created at $env:CI_BUILD_OUTPUT."
+          }
+
+          Get-Item $env:CI_BUILD_OUTPUT | Select-Object FullName, Length
 
       - name: Unity log summary and memory report
         if: ${{ !cancelled() }}
@@ -208,24 +347,34 @@ jobs:
           if (Test-Path unity-build.log) {
             Write-Output "---- Unity log: key lines (last 40) ----"
             Select-String -Path unity-build.log -Pattern 'error CS|Exception|OutOfMemory|out of memory|Build result|Build Finished|Error building Player|Insufficient' |
-              Select-Object -Last 40 | ForEach-Object { $_.Line }
+              Select-Object -Last 40 |
+              ForEach-Object { $_.Line }
+
             Write-Output "---- Unity log: last 25 lines ----"
             Get-Content unity-build.log -Tail 25
-          } else {
+          }
+          else {
             Write-Output "No unity-build.log found."
           }
+
           if (Test-Path mem.csv) {
             $rows = @(Import-Csv mem.csv)
             if ($rows.Count -gt 0) {
-              Write-Output "---- Memory (samples: $($rows.Count), every 30 s) ----"
-              Write-Output ("Lowest free RAM:   {0} MB" -f ($rows | Measure-Object free_ram_mb -Minimum).Minimum)
+              Write-Output "---- Memory (samples: $($rows.Count), every 30 seconds) ----"
+              Write-Output ("Lowest free RAM: {0} MB" -f ($rows | Measure-Object free_ram_mb -Minimum).Minimum)
               Write-Output ("Peak commit (RAM + pagefile in use): {0} MB" -f ($rows | Measure-Object commit_used_mb -Maximum).Maximum)
               Write-Output ("Peak Unity working set: {0} MB" -f ($rows | Measure-Object unity_ws_mb -Maximum).Maximum)
               Write-Output "Last 8 samples:"
               $rows | Select-Object -Last 8 | Format-Table -AutoSize
             }
+            else {
+              Write-Output "No memory samples were recorded."
+            }
           }
-          Get-CimInstance Win32_PageFileUsage | Select-Object Name, AllocatedBaseSize, CurrentUsage, PeakUsage
+
+          Get-CimInstance Win32_PageFileUsage |
+            Select-Object Name, AllocatedBaseSize, CurrentUsage, PeakUsage
+
           Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 2004 } -MaxEvents 3 -ErrorAction SilentlyContinue |
             Select-Object TimeCreated, Id, Message
 
@@ -235,14 +384,25 @@ jobs:
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
         run: |
-          if ($env:UNITY_EXE -and (Test-Path $env:UNITY_EXE)) {
-            $unityArgs = @(
-              '-quit', '-batchmode', '-nographics', '-returnlicense',
-              '-username', "`"$($env:UNITY_EMAIL)`"",
-              '-password', "`"$($env:UNITY_PASSWORD)`""
-            )
-            $proc = Start-Process -FilePath $env:UNITY_EXE -ArgumentList $unityArgs -Wait -PassThru
-            Write-Output "Return license exit code: $($proc.ExitCode)"
+          if ($env:UNITY_EXE -and (Test-Path $env:UNITY_EXE -PathType Leaf)) {
+            if ([string]::IsNullOrWhiteSpace($env:UNITY_EMAIL) -or
+                [string]::IsNullOrWhiteSpace($env:UNITY_PASSWORD)) {
+              Write-Warning "Unity credentials are unavailable; skipping license return."
+            }
+            else {
+              & $env:UNITY_EXE `
+                -quit `
+                -batchmode `
+                -nographics `
+                -returnlicense `
+                -username $env:UNITY_EMAIL `
+                -password $env:UNITY_PASSWORD
+
+              Write-Output "Return license exit code: $LASTEXITCODE"
+            }
+          }
+          else {
+            Write-Output "Unity.exe was not installed; skipping license return."
           }
 
       - name: Save Unity Library cache
@@ -253,17 +413,32 @@ jobs:
           key: Library-Android-Windows-${{ env.UNITY_VERSION }}-${{ github.run_id }}
 
       - name: Show what was built (names only)
-        run: Get-ChildItem build/Android -File | Select-Object Name, Length
+        run: |
+          if (-not (Test-Path build/Android)) {
+            throw "build/Android directory was not created."
+          }
+          Get-ChildItem build/Android -File | Select-Object Name, Length
 
-      - name: Encrypt and split output (parts under 2 GB, the Release file limit)
+      - name: Encrypt and split output (parts under 2 GB)
         env:
           PW: ${{ secrets.ARTIFACT_PASSWORD }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:PW)) {
+            throw "ARTIFACT_PASSWORD secret is empty."
+          }
+
           New-Item -ItemType Directory -Force -Path parts | Out-Null
           $buildFiles = @(Get-ChildItem build/Android -File | ForEach-Object FullName)
-          if ($buildFiles.Count -eq 0) { throw "No build files found in build/Android." }
-          7z a -t7z -mx=1 -mhe=on -v1900m "-p$env:PW" parts/output.7z @buildFiles
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if ($buildFiles.Count -eq 0) {
+            throw "No build files found in build/Android."
+          }
+
+          & 7z a -t7z -mx=1 -mhe=on -v1900m "-p$env:PW" parts/output.7z @buildFiles
+          if ($LASTEXITCODE -ne 0) {
+            throw "7-Zip failed with exit code $LASTEXITCODE."
+          }
+
           Get-ChildItem parts -File | Select-Object Name, Length
 
       - name: Publish encrypted parts as a Release
@@ -271,8 +446,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $parts = @(Get-ChildItem parts -File | ForEach-Object FullName)
-          if ($parts.Count -eq 0) { throw "No encrypted output parts found." }
-          gh release create "build-${{ github.run_number }}" @parts `
-            --title "build-${{ github.run_number }}" `
-            --notes "Encrypted build. Download all parts, then open output.7z.001 with 7-Zip."
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($parts.Count -eq 0) {
+            throw "No encrypted output parts found."
+          }
+
+          $tag = "build-${{ github.run_number }}"
+          $ghArgs = @(
+            'release', 'create', $tag
+          ) + $parts + @(
+            '--title', $tag,
+            '--notes', 'Encrypted build. Download all parts, then open output.7z.001 with 7-Zip.'
+          )
+
+          & gh @ghArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "GitHub Release creation failed with exit code $LASTEXITCODE."
+          }
