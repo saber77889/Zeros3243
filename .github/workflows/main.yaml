@@ -1,15 +1,4 @@
-# Put this file in the MASK repo (second GitHub account) at:
-#   .github/workflows/build-android.yml
-#
-# Secrets to add in the MASK repo (Settings > Secrets and variables > Actions):
-#   PRIVATE_REPO        owner/repo of the real private repo (main account)
-#   PRIVATE_REPO_TOKEN  fine-grained PAT from the MAIN account, only that repo, Contents: read-only
-#   UNITY_LICENSE       full text of your Unity .ulf license file
-#   UNITY_EMAIL         Unity account email
-#   UNITY_PASSWORD      Unity account password
-#   ARTIFACT_PASSWORD   any long random password, used to encrypt the build output
-
-name: Build Android
+name: Build Android (manual Unity)
 
 on:
   workflow_dispatch:
@@ -20,7 +9,7 @@ on:
         default: "main"
 
 permissions:
-  contents: write   # needed to create the Release that holds the encrypted build
+  contents: write
 
 jobs:
   build:
@@ -28,6 +17,7 @@ jobs:
     timeout-minutes: 340
     env:
       UNITY_VERSION: 2020.3.42f1
+      UNITY_CHANGESET: 7ade1201f527
     steps:
       - name: Mask repo name parts
         env:
@@ -44,6 +34,20 @@ jobs:
           Get-CimInstance Win32_PageFileUsage |
             Select-Object Name, AllocatedBaseSize, CurrentUsage, PeakUsage
           Get-PSDrive -PSProvider FileSystem
+
+      - name: Configure pagefile
+        continue-on-error: true
+        uses: al-cheb/configure-pagefile-action@v1.4
+        with:
+          minimum-size: 24GB
+          maximum-size: 48GB
+          disk-root: "C:"
+
+      - name: Show pagefile after change
+        run: |
+          Get-CimInstance Win32_PageFileUsage |
+            Select-Object Name, AllocatedBaseSize, CurrentUsage, PeakUsage
+          Get-PSDrive C
 
       - name: Checkout private repo into neutral folder
         uses: actions/checkout@v4
@@ -92,35 +96,154 @@ jobs:
           Write-Output "::add-mask::$serial"
           Add-Content -Path $env:GITHUB_ENV -Value "UNITY_SERIAL=$serial" -Encoding utf8
 
-      - name: Build Android on Windows
-        uses: game-ci/unity-builder@v4
+      - name: Install Unity editor with Android support
+        uses: RageAgainstThePixel/unity-setup@v1
         with:
-          targetPlatform: Android
-          unityVersion: ${{ env.UNITY_VERSION }}
-          projectPath: src
-          buildName: app
-          buildsPath: build/Android
-          versioning: Custom
-          version: 0.0.${{ github.run_number }}
-          androidVersionCode: ${{ github.run_number }}
-          androidExportType: androidPackage
-          androidSymbolType: none
-          dockerCpuLimit: 4
-          dockerMemoryLimit: 16g
+          unity-version: ${{ env.UNITY_VERSION }} (${{ env.UNITY_CHANGESET }})
+          build-targets: Android
+          modules: android-open-jdk, android-sdk-ndk-tools
+
+      - name: Locate Unity.exe
+        run: |
+          $p = $env:UNITY_EDITOR_PATH
+          if (-not $p) { throw "UNITY_EDITOR_PATH was not set by the setup action." }
+          $candidates = @($p, (Join-Path $p 'Unity.exe'), (Join-Path $p 'Editor\Unity.exe'))
+          $exe = $candidates | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $exe) { throw "Could not find Unity.exe from UNITY_EDITOR_PATH=$p" }
+          Write-Output "Unity found: $exe"
+          Add-Content -Path $env:GITHUB_ENV -Value "UNITY_EXE=$exe" -Encoding utf8
+
+      - name: Activate Unity license
         env:
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
-
-      - name: If the build failed, inspect Windows memory diagnostics
-        if: failure()
         run: |
-          Get-CimInstance Win32_OperatingSystem |
-            Select-Object TotalVisibleMemorySize, FreePhysicalMemory
-          Get-CimInstance Win32_PageFileUsage |
-            Select-Object Name, AllocatedBaseSize, CurrentUsage, PeakUsage
-          Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 2004 } -MaxEvents 5 `
-            -ErrorAction SilentlyContinue |
+          $log = Join-Path (Get-Location).Path 'activation.log'
+          $unityArgs = @(
+            '-quit', '-batchmode', '-nographics',
+            '-serial', $env:UNITY_SERIAL,
+            '-username', "`"$($env:UNITY_EMAIL)`"",
+            '-password', "`"$($env:UNITY_PASSWORD)`"",
+            '-logFile', "`"$log`""
+          )
+          $proc = Start-Process -FilePath $env:UNITY_EXE -ArgumentList $unityArgs -Wait -PassThru
+          Write-Output "Activation exit code: $($proc.ExitCode)"
+          if (Test-Path $log) {
+            Select-String -Path $log -Pattern 'licens|activat|error' |
+              Select-Object -Last 15 |
+              ForEach-Object { $_.Line -replace [regex]::Escape($env:UNITY_SERIAL), '***' }
+          }
+          if ($proc.ExitCode -ne 0) { throw "Unity license activation failed." }
+
+      - name: Write CI build method
+        run: |
+          $dir = "src/Assets/Editor"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          @'
+          using System;
+          using System.Linq;
+          using UnityEditor;
+          using UnityEditor.Build.Reporting;
+
+          public static class CiAndroidBuild
+          {
+              public static void Build()
+              {
+                  var scenes = EditorBuildSettings.scenes.Where(s => s.enabled).Select(s => s.path).ToArray();
+                  var output = Environment.GetEnvironmentVariable("CI_BUILD_OUTPUT");
+                  EditorUserBuildSettings.buildAppBundle = false;
+                  var options = new BuildPlayerOptions
+                  {
+                      scenes = scenes,
+                      locationPathName = output,
+                      target = BuildTarget.Android,
+                      targetGroup = BuildTargetGroup.Android,
+                      options = BuildOptions.None
+                  };
+                  var report = BuildPipeline.BuildPlayer(options);
+                  Console.WriteLine("Build result: " + report.summary.result + ", size: " + report.summary.totalSize);
+                  EditorApplication.Exit(report.summary.result == BuildResult.Succeeded ? 0 : 2);
+              }
+          }
+          '@ | Set-Content -Path "$dir/CiAndroidBuild.cs" -Encoding utf8
+
+      - name: Build Android with Unity (memory sampled every 30 s)
+        run: |
+          New-Item -ItemType Directory -Force -Path build/Android | Out-Null
+          $here = (Get-Location).Path
+          $env:CI_BUILD_OUTPUT = Join-Path $here 'build\Android\app.apk'
+          $env:MEM_LOG = Join-Path $here 'mem.csv'
+          "minute,free_ram_mb,commit_used_mb,unity_ws_mb" | Set-Content $env:MEM_LOG
+
+          $mon = Start-Job -ScriptBlock {
+            $t0 = Get-Date
+            while ($true) {
+              $os = Get-CimInstance Win32_OperatingSystem
+              $u = (Get-Process -Name Unity -ErrorAction SilentlyContinue | Measure-Object WorkingSet64 -Sum).Sum
+              $line = "{0},{1},{2},{3}" -f [int]((Get-Date) - $t0).TotalMinutes,
+                [int]($os.FreePhysicalMemory / 1KB),
+                [int](($os.TotalVirtualMemorySize - $os.FreeVirtualMemory) / 1KB),
+                [int]($u / 1MB)
+              Add-Content -Path $env:MEM_LOG -Value $line
+              Start-Sleep -Seconds 30
+            }
+          }
+
+          $project = (Resolve-Path src).Path
+          $unityArgs = @(
+            '-batchmode', '-nographics', '-quit',
+            '-projectPath', "`"$project`"",
+            '-buildTarget', 'Android',
+            '-executeMethod', 'CiAndroidBuild.Build',
+            '-logFile', "`"$here\unity-build.log`""
+          )
+          $proc = Start-Process -FilePath $env:UNITY_EXE -ArgumentList $unityArgs -Wait -PassThru
+          Stop-Job $mon -ErrorAction SilentlyContinue
+          Write-Output "Unity exit code: $($proc.ExitCode)"
+          if ($proc.ExitCode -ne 0) { exit $proc.ExitCode }
+
+      - name: Unity log summary and memory report
+        if: ${{ !cancelled() }}
+        run: |
+          if (Test-Path unity-build.log) {
+            Write-Output "---- Unity log: key lines (last 40) ----"
+            Select-String -Path unity-build.log -Pattern 'error CS|Exception|OutOfMemory|out of memory|Build result|Build Finished|Error building Player|Insufficient' |
+              Select-Object -Last 40 | ForEach-Object { $_.Line }
+            Write-Output "---- Unity log: last 25 lines ----"
+            Get-Content unity-build.log -Tail 25
+          } else {
+            Write-Output "No unity-build.log found."
+          }
+          if (Test-Path mem.csv) {
+            $rows = @(Import-Csv mem.csv)
+            if ($rows.Count -gt 0) {
+              Write-Output "---- Memory (samples: $($rows.Count), every 30 s) ----"
+              Write-Output ("Lowest free RAM:   {0} MB" -f ($rows | Measure-Object free_ram_mb -Minimum).Minimum)
+              Write-Output ("Peak commit (RAM + pagefile in use): {0} MB" -f ($rows | Measure-Object commit_used_mb -Maximum).Maximum)
+              Write-Output ("Peak Unity working set: {0} MB" -f ($rows | Measure-Object unity_ws_mb -Maximum).Maximum)
+              Write-Output "Last 8 samples:"
+              $rows | Select-Object -Last 8 | Format-Table -AutoSize
+            }
+          }
+          Get-CimInstance Win32_PageFileUsage | Select-Object Name, AllocatedBaseSize, CurrentUsage, PeakUsage
+          Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 2004 } -MaxEvents 3 -ErrorAction SilentlyContinue |
             Select-Object TimeCreated, Id, Message
+
+      - name: Return Unity license
+        if: ${{ always() }}
+        env:
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        run: |
+          if ($env:UNITY_EXE -and (Test-Path $env:UNITY_EXE)) {
+            $unityArgs = @(
+              '-quit', '-batchmode', '-nographics', '-returnlicense',
+              '-username', "`"$($env:UNITY_EMAIL)`"",
+              '-password', "`"$($env:UNITY_PASSWORD)`""
+            )
+            $proc = Start-Process -FilePath $env:UNITY_EXE -ArgumentList $unityArgs -Wait -PassThru
+            Write-Output "Return license exit code: $($proc.ExitCode)"
+          }
 
       - name: Save Unity Library cache
         if: ${{ !cancelled() }}
