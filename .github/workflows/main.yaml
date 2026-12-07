@@ -147,15 +147,18 @@ jobs:
           Write-Output "::add-mask::$serial"
           Add-Content -Path $env:GITHUB_ENV -Value "UNITY_SERIAL=$serial" -Encoding utf8
 
-      - name: Install Unity editor with Android support
+      - name: Install Unity editor with Android support (no interactive UAC)
         id: unity-setup
         uses: RageAgainstThePixel/unity-setup@v3
+        env:
+          UNITY_NO_ELEVATE: "1"
         with:
           version-file: src/ProjectSettings/ProjectVersion.txt
           unity-version: ${{ env.UNITY_VERSION }} (${{ env.UNITY_CHANGESET }})
           architecture: x86_64
           build-targets: Android
           modules: android-open-jdk, android-sdk-ndk-tools
+          install-path: ${{ runner.temp }}\UnityEditors
           cache-installation: true
           allow-security-alert: true
 
