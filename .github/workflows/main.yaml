@@ -109,44 +109,6 @@ jobs:
             Write-Output "src/Library: not present (first run or cache miss)"
           }
 
-      - name: Extract Unity serial
-        env:
-          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:UNITY_LICENSE)) {
-            throw "UNITY_LICENSE secret is empty. Provide the Unity .ulf license content."
-          }
-
-          $match = [regex]::Match(
-            $env:UNITY_LICENSE,
-            '<DeveloperData\s+Value="([^"]+)"'
-          )
-
-          if (-not $match.Success) {
-            throw "UNITY_LICENSE is not a valid Unity .ulf license file: DeveloperData was not found."
-          }
-
-          try {
-            $decoded = [System.Text.Encoding]::Latin1.GetString(
-              [Convert]::FromBase64String($match.Groups[1].Value)
-            )
-          }
-          catch {
-            throw "The DeveloperData value in UNITY_LICENSE is not valid Base64."
-          }
-
-          if ($decoded.Length -le 4) {
-            throw "Failed to extract a Unity serial from UNITY_LICENSE."
-          }
-
-          $serial = $decoded.Substring(4).Trim()
-          if ([string]::IsNullOrWhiteSpace($serial)) {
-            throw "The extracted Unity serial is empty."
-          }
-
-          Write-Output "::add-mask::$serial"
-          Add-Content -Path $env:GITHUB_ENV -Value "UNITY_SERIAL=$serial" -Encoding utf8
-
       - name: Install Unity editor with Android support (no interactive UAC)
         id: unity-setup
         uses: RageAgainstThePixel/unity-setup@v3
@@ -186,43 +148,74 @@ jobs:
           Write-Output "Unity found: $exe"
           Add-Content -Path $env:GITHUB_ENV -Value "UNITY_EXE=$exe" -Encoding utf8
 
-      - name: Activate Unity license
+      - name: Activate Unity license (Personal, .ulf file)
         env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:UNITY_EMAIL)) {
-            throw "UNITY_EMAIL secret is empty."
-          }
-          if ([string]::IsNullOrWhiteSpace($env:UNITY_PASSWORD)) {
-            throw "UNITY_PASSWORD secret is empty."
-          }
-          if ([string]::IsNullOrWhiteSpace($env:UNITY_SERIAL)) {
-            throw "UNITY_SERIAL was not extracted. Check the UNITY_LICENSE secret."
+          if ([string]::IsNullOrWhiteSpace($env:UNITY_LICENSE)) {
+            throw "UNITY_LICENSE secret is empty. Paste the FULL content of your Unity Personal .ulf license file (the whole XML, starting with <?xml version=...>)."
           }
 
           $log = Join-Path (Get-Location).Path 'activation.log'
+          $ulf = Join-Path $env:RUNNER_TEMP 'Unity_lic.ulf'
 
-          & $env:UNITY_EXE `
-            -quit `
-            -batchmode `
-            -nographics `
-            -serial $env:UNITY_SERIAL `
-            -username $env:UNITY_EMAIL `
-            -password $env:UNITY_PASSWORD `
-            -logFile $log
+          # Write the .ulf as UTF-8 WITHOUT a BOM (a BOM can make Unity reject the file).
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText($ulf, $env:UNITY_LICENSE.Trim(), $utf8NoBom)
 
+          # Unity Personal licenses have NO serial number, so activation must not
+          # use -serial (that path is only for Plus/Pro seats). The supported CI
+          # flow for Personal is to install the .ulf file with -manualLicenseFile.
+          Write-Output "Activating with -manualLicenseFile ..."
+          & $env:UNITY_EXE -quit -batchmode -nographics -manualLicenseFile $ulf -logFile $log
           $activationExitCode = $LASTEXITCODE
-          Write-Output "Activation exit code: $activationExitCode"
+
+          if ($null -eq $activationExitCode) {
+            throw "Unity.exe could not be started. UNITY_EXE='$env:UNITY_EXE'"
+          }
+          Write-Output "manualLicenseFile exit code: $activationExitCode"
+
+          # Fallback: a plain login (no serial) grants the Personal license
+          # automatically. This is exactly how GameCI generates Personal .ulf
+          # files, and it works headless because the account has no 2FA.
+          if ($activationExitCode -ne 0) {
+            if ([string]::IsNullOrWhiteSpace($env:UNITY_EMAIL) -or
+                [string]::IsNullOrWhiteSpace($env:UNITY_PASSWORD)) {
+              Write-Warning "UNITY_EMAIL / UNITY_PASSWORD secrets are empty; cannot retry activation with credentials."
+            }
+            else {
+              Write-Output "Retrying activation with Unity account credentials (no serial)..."
+              & $env:UNITY_EXE -quit -batchmode -nographics -username $env:UNITY_EMAIL -password $env:UNITY_PASSWORD -logFile $log
+              $activationExitCode = $LASTEXITCODE
+              Write-Output "credentials activation exit code: $activationExitCode"
+            }
+          }
 
           if (Test-Path $log) {
-            Select-String -Path $log -Pattern 'licens|activat|error' |
-              Select-Object -Last 15 |
-              ForEach-Object { $_.Line -replace [regex]::Escape($env:UNITY_SERIAL), '***' }
+            Write-Output "---- activation.log: licensing-related lines ----"
+            Select-String -Path $log -Pattern 'licens|activat|error|invalid|fail' |
+              Select-Object -Last 25 |
+              ForEach-Object { $_.Line }
+
+            Write-Output "---- activation.log: last 10 lines ----"
+            Get-Content $log -Tail 10
+          }
+          else {
+            Write-Output "No activation.log was created."
           }
 
           if ($activationExitCode -ne 0) {
-            throw "Unity license activation failed. Check activation.log."
+            throw "Unity license activation failed (exit code $activationExitCode). See the activation.log lines above."
+          }
+
+          $installed = Join-Path $env:ProgramData 'Unity\Unity_lic.ulf'
+          if (Test-Path $installed) {
+            Write-Output "License installed: $installed"
+          }
+          else {
+            Write-Warning "$installed was not found after activation. Continuing; if activation truly did not take effect, the build will fail with a licensing error in unity-build.log."
           }
 
       - name: Write CI build method
@@ -296,7 +289,12 @@ jobs:
             while ($true) {
               $os = Get-CimInstance Win32_OperatingSystem
               $unityProcesses = Get-Process -Name Unity -ErrorAction SilentlyContinue
-              $unityWorkingSet = ($unityProcesses | Measure-Object WorkingSet64 -Sum).Sum
+
+              $unityWorkingSet = 0
+              if ($unityProcesses) {
+                $sum = ($unityProcesses | Measure-Object WorkingSet64 -Sum).Sum
+                if ($sum) { $unityWorkingSet = $sum }
+              }
 
               $line = "{0},{1},{2},{3}" -f `
                 [int]((Get-Date) - $t0).TotalMinutes, `
@@ -326,6 +324,10 @@ jobs:
 
             & $env:UNITY_EXE @unityArgs
             $unityExitCode = $LASTEXITCODE
+
+            if ($null -eq $unityExitCode) {
+              throw "Unity.exe could not be started. UNITY_EXE='$env:UNITY_EXE'"
+            }
           }
           finally {
             Stop-Job -Job $mon -ErrorAction SilentlyContinue
@@ -381,31 +383,19 @@ jobs:
           Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 2004 } -MaxEvents 3 -ErrorAction SilentlyContinue |
             Select-Object TimeCreated, Id, Message
 
-      - name: Return Unity license
+      - name: Remove installed Unity license (Personal .ulf has no return)
         if: ${{ always() }}
-        env:
-          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
-          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
         run: |
-          if ($env:UNITY_EXE -and (Test-Path $env:UNITY_EXE -PathType Leaf)) {
-            if ([string]::IsNullOrWhiteSpace($env:UNITY_EMAIL) -or
-                [string]::IsNullOrWhiteSpace($env:UNITY_PASSWORD)) {
-              Write-Warning "Unity credentials are unavailable; skipping license return."
-            }
-            else {
-              & $env:UNITY_EXE `
-                -quit `
-                -batchmode `
-                -nographics `
-                -returnlicense `
-                -username $env:UNITY_EMAIL `
-                -password $env:UNITY_PASSWORD
-
-              Write-Output "Return license exit code: $LASTEXITCODE"
-            }
+          # Personal licenses activated from a .ulf file are not seat-based, so
+          # -returnlicense does not apply; the runner VM is ephemeral anyway.
+          # Just remove the installed license file for hygiene.
+          $installed = Join-Path $env:ProgramData 'Unity\Unity_lic.ulf'
+          if (Test-Path $installed) {
+            Remove-Item -Force $installed
+            Write-Output "Removed $installed"
           }
           else {
-            Write-Output "Unity.exe was not installed; skipping license return."
+            Write-Output "No installed license file found; nothing to clean up."
           }
 
       - name: Save Unity Library cache
