@@ -156,7 +156,6 @@ jobs:
             --env ANDROID_VERSION_CODE="${{ github.run_number }}" \
             --env ANDROID_EXPORT_TYPE=androidPackage \
             --env ANDROID_SYMBOL_TYPE=none \
-            --env CUSTOM_PARAMETERS="-job-worker-count 1" \
             --env RUN_AS_HOST_USER=false \
             --env GITHUB_REF="${{ github.ref }}" \
             --env GITHUB_SHA="${{ github.sha }}" \
