@@ -165,6 +165,35 @@ jobs:
           Write-Output "Unity found: $exe"
           Add-Content -Path $env:GITHUB_ENV -Value "UNITY_EXE=$exe" -Encoding utf8
 
+      - name: Install Visual C++ runtimes Unity 2020 may need
+        run: |
+          choco install vcredist2010 vcredist2013 -y --no-progress
+          if ($LASTEXITCODE -notin 0, 3010) { throw "Runtime install failed: $LASTEXITCODE" }
+
+      - name: Check that Unity can start
+        run: |
+          $p = Start-Process -FilePath $env:UNITY_EXE -ArgumentList '-version' -NoNewWindow -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "Unity did not respond within 2 minutes." }
+          Write-Output "Exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne -1073741515) { exit 0 }
+
+          Write-Output "A DLL is missing. Searching for it..."
+          $dir = Split-Path $env:UNITY_EXE
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          $files = @($env:UNITY_EXE) + @(Get-ChildItem $dir -Filter *.dll | ForEach-Object FullName)
+          $missing = foreach ($f in $files) {
+            foreach ($line in (& $dumpbin /nologo /dependents $f)) {
+              $name = $line.Trim()
+              if ($name -notmatch '^[\w\-\.\+]+\.dll$' -or $name -match '^(api|ext)-ms-') { continue }
+              if ((Test-Path (Join-Path $dir $name)) -or (Test-Path (Join-Path "$env:windir\System32" $name))) { continue }
+              "$name (needed by $(Split-Path $f -Leaf))"
+            }
+          }
+          $missing | Sort-Object -Unique
+          throw "Unity cannot start because of a missing DLL."
+
       - name: Write CI build method
         run: |
           $dir = "src/Assets/Editor"
