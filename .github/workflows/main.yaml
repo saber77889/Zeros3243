@@ -330,6 +330,25 @@ jobs:
           Copy-Item $apk.FullName build\Android\app.apk
           Get-Item build\Android\app.apk | Select-Object Name, Length
 
+      # Unity writes the OBB expansion file during export (Split Application Binary),
+      # so Gradle never copies it. Find it and add it to the output folder.
+      # Generic file name on purpose: the package id must not appear in public logs.
+      # Before installing, rename it to main.<versionCode>.<package>.obb.
+      - name: Collect OBB expansion file
+        continue-on-error: true
+        run: |
+          $obbs = @(Get-ChildItem build -Recurse -File -Filter *.obb -ErrorAction SilentlyContinue) +
+                  @(Get-ChildItem . -File -Filter *.obb -ErrorAction SilentlyContinue)
+          if ($obbs.Count -eq 0) {
+            Write-Warning "No .obb file found. Largest files in the export (size and extension only):"
+            Get-ChildItem build/export -Recurse -File | Sort-Object Length -Descending |
+              Select-Object -First 5 | ForEach-Object { "{0} bytes {1}" -f $_.Length, $_.Extension }
+            return
+          }
+          $obb = $obbs | Sort-Object Length -Descending | Select-Object -First 1
+          Write-Output ("OBB found, {0:N0} bytes" -f $obb.Length)
+          Copy-Item $obb.FullName build/Android/app.main.obb
+
       - name: Upload Gradle project if packaging did not succeed
         if: ${{ !success() && steps.zip-gradle.outcome == 'success' }}
         env:
