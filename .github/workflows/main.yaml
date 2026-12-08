@@ -221,6 +221,8 @@ jobs:
                       throw new Exception("No enabled scenes were found in EditorBuildSettings.");
                   }
                   EditorUserBuildSettings.buildAppBundle = false;
+                  // Export only; the workflow runs Gradle with its own memory limit.
+                  EditorUserBuildSettings.exportAsGoogleAndroidProject = true;
                   var options = new BuildPlayerOptions
                   {
                       scenes = scenes,
@@ -257,14 +259,10 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path build/Android | Out-Null
           $here = (Get-Location).Path
-          $env:CI_BUILD_OUTPUT = Join-Path $here 'build\Android\app.apk'
+          $env:CI_BUILD_OUTPUT = Join-Path $here 'build\export'
           $memoryLog = Join-Path $here 'mem.csv'
           "minute,free_ram_mb,commit_used_mb,editor_ws_mb" | Set-Content $memoryLog
           $project = (Resolve-Path src).Path
-
-          # Gradle ran out of Java heap in packageRelease. _JAVA_OPTIONS
-          # overrides the -Xmx that Unity gives Gradle.
-          $env:_JAVA_OPTIONS = '-Xmx8g'
 
           # "-logFile -" plus -NoNewWindow sends Unity's log straight to this console.
           $unityArgs = '-batchmode -nographics -quit -projectPath "{0}" -buildTarget Android -executeMethod CiAndroidBuild.Build -logFile -' -f $project
@@ -294,10 +292,54 @@ jobs:
           if ($unity.ExitCode -ne 0) {
             throw "Unity Android build failed with exit code $($unity.ExitCode)."
           }
-          if (-not (Test-Path $env:CI_BUILD_OUTPUT -PathType Leaf)) {
-            throw "Unity returned success but the APK was not created."
+          if (-not (Test-Path (Join-Path $env:CI_BUILD_OUTPUT 'launcher\build.gradle'))) {
+            throw "Unity returned success but the Android project was not exported."
           }
-          Get-Item $env:CI_BUILD_OUTPUT | Select-Object FullName, Length
+
+      - name: Zip exported Gradle project (encrypted)
+        id: zip-gradle
+        env:
+          PW: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:PW)) { throw "ARTIFACT_PASSWORD secret is empty." }
+          & 7z a -t7z -mx=1 -mhe=on -v1900m "-p$env:PW" gradle-parts/gradle-project.7z .\build\export
+          if ($LASTEXITCODE -ne 0) { throw "7-Zip failed with exit code $LASTEXITCODE." }
+          Get-ChildItem gradle-parts | Select-Object Name, Length
+
+      - name: Package APK with Gradle (8 GB heap)
+        run: |
+          $player = Join-Path (Split-Path $env:UNITY_EXE) 'Data\PlaybackEngines\AndroidPlayer'
+          $env:JAVA_HOME = "$player\OpenJDK"
+          $env:ANDROID_HOME = "$player\SDK"
+          $env:ANDROID_SDK_ROOT = "$player\SDK"
+          $env:ANDROID_NDK_HOME = "$player\NDK"
+          $launcher = Get-ChildItem "$player\Tools\gradle\lib\gradle-launcher-*.jar" | Select-Object -First 1
+          if (-not $launcher) { throw "Unity's Gradle was not found." }
+
+          $export = (Resolve-Path build\export).Path
+          $props = Join-Path $export 'local.properties'
+          if (-not (Test-Path $props)) {
+            "sdk.dir=$player\SDK", "ndk.dir=$player\NDK" -replace '\\', '/' | Set-Content $props
+          }
+
+          & "$env:JAVA_HOME\bin\java.exe" -classpath $launcher.FullName org.gradle.launcher.GradleMain "-Dorg.gradle.jvmargs=-Xmx8g" -p $export --no-daemon --stacktrace assembleRelease
+          if ($LASTEXITCODE -ne 0) { throw "Gradle failed with exit code $LASTEXITCODE." }
+
+          $apk = Get-ChildItem "$export\launcher\build\outputs\apk\release\*.apk" | Select-Object -First 1
+          if (-not $apk) { throw "Gradle succeeded but no APK was found." }
+          Copy-Item $apk.FullName build\Android\app.apk
+          Get-Item build\Android\app.apk | Select-Object Name, Length
+
+      - name: Upload Gradle project if packaging did not succeed
+        if: ${{ !success() && steps.zip-gradle.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $parts = @(Get-ChildItem gradle-parts -File | ForEach-Object FullName)
+          $tag = "gradle-${{ github.run_number }}-${{ github.run_attempt }}"
+          & gh release create $tag @parts --title $tag --notes "Encrypted Gradle project. Download all parts, then open gradle-project.7z.001 with 7-Zip."
+          if ($LASTEXITCODE -ne 0) { throw "Release upload failed with exit code $LASTEXITCODE." }
 
       - name: Memory report
         if: ${{ !cancelled() }}
