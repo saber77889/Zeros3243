@@ -127,6 +127,26 @@ jobs:
           restore-keys: |
             gradle-android-deps-${{ env.UNITY_VERSION }}-
 
+      - name: Install Unity license file (Personal .ulf)
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:UNITY_LICENSE)) {
+            throw "UNITY_LICENSE secret is empty. Paste the FULL content of your Unity_lic.ulf file into the secret."
+          }
+          $license = $env:UNITY_LICENSE.Trim()
+          if (($license -notmatch '<License') -and ($license -notmatch '<DeveloperData')) {
+            throw "UNITY_LICENSE does not look like a .ulf file (no <License> / <DeveloperData> element). Copy the entire Unity_lic.ulf file content, not just one field."
+          }
+          $dest = "C:\ProgramData\Unity\Unity_lic.ulf"
+          New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
+          [System.IO.File]::WriteAllText($dest, $license, [System.Text.UTF8Encoding]::new($false))
+          $info = Get-Item $dest
+          Write-Output "License file installed: $($info.FullName) ($($info.Length) bytes)"
+          # Validation happens at editor startup: if the license is invalid,
+          # the build step's Unity launch fails within the first minutes and
+          # the log summary step prints the license error lines.
+
       - name: Install Unity editor with Android support
         id: unity-setup
         uses: RageAgainstThePixel/unity-setup@v3
@@ -141,15 +161,6 @@ jobs:
           install-path: ${{ runner.temp }}\UnityEditors
           cache-installation: true
           allow-security-alert: true
-
-      # A Personal .ulf copied from your PC is tied to that PC, so the runner
-      # has to activate with your Unity account instead.
-      - name: Activate Unity Personal license
-        uses: RageAgainstThePixel/activate-unity-license@v3
-        with:
-          license: personal
-          username: ${{ secrets.UNITY_EMAIL }}
-          password: ${{ secrets.UNITY_PASSWORD }}
 
       - name: Locate Unity.exe
         run: |
