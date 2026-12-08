@@ -7,10 +7,6 @@ on:
         description: "Branch, tag or commit of the private repo to build"
         required: false
         default: "main"
-      expected_minutes:
-        description: "Rough expected build duration in minutes (progress-bar estimate only)"
-        required: false
-        default: "210"
 
 permissions:
   contents: write
@@ -32,7 +28,6 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:FULL)) {
             throw "PRIVATE_REPO secret is empty. Expected owner/repository."
           }
-
           $parts = $env:FULL -split '/', 2
           foreach ($part in $parts) {
             if (-not [string]::IsNullOrWhiteSpace($part)) {
@@ -85,40 +80,23 @@ jobs:
           if (-not (Test-Path $versionFile -PathType Leaf)) {
             throw "Unity version file not found: $versionFile"
           }
-
           $contents = Get-Content $versionFile -Raw
-          $expectedVersion = "m_EditorVersion: $env:UNITY_VERSION"
-          $expectedChangeset = "m_EditorVersionWithRevision: $env:UNITY_VERSION ($env:UNITY_CHANGESET)"
-
-          if ($contents -notmatch [regex]::Escape($expectedVersion)) {
-            throw "ProjectVersion.txt does not match UNITY_VERSION=$env:UNITY_VERSION. Update the workflow variables or the project version file."
+          if ($contents -notmatch [regex]::Escape("m_EditorVersion: $env:UNITY_VERSION")) {
+            throw "ProjectVersion.txt does not match UNITY_VERSION=$env:UNITY_VERSION."
           }
-
-          if ($contents -notmatch [regex]::Escape($expectedChangeset)) {
-            Write-Warning "ProjectVersion.txt does not contain the expected changeset $env:UNITY_CHANGESET. The setup step will still use the explicitly pinned version and changeset."
-          }
-
           Get-Content $versionFile
 
       - name: Compute Library cache key (content-addressed)
         env:
-          # Native runner hashing of project CONTENT: unchanged project ->
-          # exact cache hit (no re-import at all); changed project -> prefix
-          # fallback restores the previous Library (delta import only).
           PROJECT_HASH: ${{ hashFiles('src/Assets/**', 'src/Packages/**', 'src/ProjectSettings/**') }}
         run: |
-          # Computed ONCE and exported via GITHUB_ENV so restore and save use
-          # the identical key: the CI build script written into
-          # src/Assets/Editor later in this run must not change the key, and
-          # re-evaluating hashFiles() at save time would give a different
-          # answer (the new .cs file would be included).
+          # Computed once, so restore and save use the identical key even
+          # after the CI build script is added to src/Assets/Editor.
           if ([string]::IsNullOrEmpty($env:PROJECT_HASH)) {
-            throw "Project content hash is empty - nothing found under src/Assets, src/Packages or src/ProjectSettings?"
+            throw "Project content hash is empty."
           }
-
           $key = 'Library-Android-Windows-{0}-{1}' -f $env:UNITY_VERSION, $env:PROJECT_HASH.Substring(0, 16)
           $prefix = 'Library-Android-Windows-{0}-' -f $env:UNITY_VERSION
-
           Write-Output "Library cache key: $key"
           Add-Content -Path $env:GITHUB_ENV -Value "LIBRARY_CACHE_KEY=$key"
           Add-Content -Path $env:GITHUB_ENV -Value "LIBRARY_CACHE_KEY_PREFIX=$prefix"
@@ -128,34 +106,12 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: src/Library
-          # Content-addressed key computed in the previous step. The old key
-          # contained github.run_id, so EVERY run saved a fresh multi-GB
-          # entry, blew past the 10 GB repo cache limit and evicted the
-          # editor-install cache (and older Library entries) in an endless
-          # loop - nothing ever stayed cached.
           key: ${{ env.LIBRARY_CACHE_KEY }}
-          # When project content changed since the last save, the prefix
-          # fallback still restores the previous Library so Unity re-imports
-          # only what actually changed.
           restore-keys: |
             ${{ env.LIBRARY_CACHE_KEY_PREFIX }}
 
-      - name: Cache status
-        run: |
-          Write-Output "cache hit (exact): ${{ steps.library-cache.outputs.cache-hit }}"
-          Write-Output "restored key: ${{ steps.library-cache.outputs.cache-matched-key }}"
-
-          if (Test-Path src/Library) {
-            Get-ChildItem src/Library -Force | Measure-Object
-          }
-          else {
-            Write-Output "src/Library: not present (first run or cache miss)"
-          }
-
       - name: Compute Gradle dependency cache key
         env:
-          # Gradle pulls the same Maven artifacts every run unless cached.
-          # The dependency set is fixed by the Unity version + packages.
           PKG_HASH: ${{ hashFiles('src/Packages/manifest.json', 'src/Packages/packages-lock.json') }}
         run: |
           $key = 'gradle-android-deps-{0}-{1}' -f $env:UNITY_VERSION, $env:PKG_HASH
@@ -166,50 +122,12 @@ jobs:
         id: gradle-cache
         uses: actions/cache/restore@v5
         with:
-          # modules-2 holds the downloaded Maven artifacts (AndroidX, Play
-          # Core etc). Excluding the rest of ~/.gradle avoids caching
-          # daemon/lock state that does not survive across runners.
           path: ~\.gradle\caches\modules-2
           key: ${{ env.GRADLE_CACHE_KEY }}
           restore-keys: |
             gradle-android-deps-${{ env.UNITY_VERSION }}-
 
-      # ─────────────────────────────────────────────────────────────────────
-      # LICENSING (Personal license)
-      #
-      # Personal licenses CANNOT be activated with -serial: serial-based
-      # activation exists only for Plus/Pro. A Personal license is a signed
-      # .ulf file that Unity 2020.3 reads from disk. So activation is just:
-      # write the .ulf to C:\ProgramData\Unity\Unity_lic.ulf. No email,
-      # no password, no Unity.exe call, nothing to return afterwards.
-      # (https://game.ci/docs/github/activation)
-      # ─────────────────────────────────────────────────────────────────────
-      - name: Install Unity license file (Personal .ulf)
-        env:
-          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:UNITY_LICENSE)) {
-            throw "UNITY_LICENSE secret is empty. Paste the FULL content of your Unity_lic.ulf file into the secret."
-          }
-
-          $license = $env:UNITY_LICENSE.Trim()
-
-          if (($license -notmatch '<License') -and ($license -notmatch '<DeveloperData')) {
-            throw "UNITY_LICENSE does not look like a .ulf file (no <License> / <DeveloperData> element). Copy the entire Unity_lic.ulf file content, not just one field."
-          }
-
-          $dest = "C:\ProgramData\Unity\Unity_lic.ulf"
-          New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
-          [System.IO.File]::WriteAllText($dest, $license, [System.Text.UTF8Encoding]::new($false))
-
-          $info = Get-Item $dest
-          Write-Output "License file installed: $($info.FullName) ($($info.Length) bytes)"
-
-          # Validation happens at editor startup: if the license is invalid,
-          # the build step's Unity launch fails within the first minutes and
-          # the log summary step prints the license error lines.
-
-      - name: Install Unity editor with Android support (no interactive UAC)
+      - name: Install Unity editor with Android support
         id: unity-setup
         uses: RageAgainstThePixel/unity-setup@v3
         env:
@@ -224,27 +142,28 @@ jobs:
           cache-installation: true
           allow-security-alert: true
 
+      # A Personal .ulf copied from your PC is tied to that PC, so the runner
+      # has to activate with your Unity account instead.
+      - name: Activate Unity Personal license
+        uses: RageAgainstThePixel/activate-unity-license@v3
+        with:
+          license: personal
+          username: ${{ secrets.UNITY_EMAIL }}
+          password: ${{ secrets.UNITY_PASSWORD }}
+
       - name: Locate Unity.exe
         run: |
           $p = $env:UNITY_EDITOR_PATH
           if (-not $p) {
             throw "UNITY_EDITOR_PATH was not set by unity-setup."
           }
-
-          $candidates = @(
-            $p,
-            (Join-Path $p 'Unity.exe'),
-            (Join-Path $p 'Editor\Unity.exe')
-          )
-
+          $candidates = @($p, (Join-Path $p 'Unity.exe'), (Join-Path $p 'Editor\Unity.exe'))
           $exe = $candidates |
             Where-Object { Test-Path $_ -PathType Leaf } |
             Select-Object -First 1
-
           if (-not $exe) {
             throw "Could not find Unity.exe from UNITY_EDITOR_PATH=$p"
           }
-
           Write-Output "Unity found: $exe"
           Add-Content -Path $env:GITHUB_ENV -Value "UNITY_EXE=$exe" -Encoding utf8
 
@@ -252,13 +171,11 @@ jobs:
         run: |
           $dir = "src/Assets/Editor"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-
           @'
           using System;
           using System.Linq;
           using UnityEditor;
           using UnityEditor.Build.Reporting;
-
           public static class CiAndroidBuild
           {
               public static void Build()
@@ -267,20 +184,16 @@ jobs:
                       .Where(s => s.enabled)
                       .Select(s => s.path)
                       .ToArray();
-
                   var output = Environment.GetEnvironmentVariable("CI_BUILD_OUTPUT");
                   if (string.IsNullOrWhiteSpace(output))
                   {
                       throw new Exception("CI_BUILD_OUTPUT environment variable is empty.");
                   }
-
                   if (scenes.Length == 0)
                   {
                       throw new Exception("No enabled scenes were found in EditorBuildSettings.");
                   }
-
                   EditorUserBuildSettings.buildAppBundle = false;
-
                   var options = new BuildPlayerOptions
                   {
                       scenes = scenes,
@@ -289,13 +202,11 @@ jobs:
                       targetGroup = BuildTargetGroup.Android,
                       options = BuildOptions.None
                   };
-
                   var report = BuildPipeline.BuildPlayer(options);
                   Console.WriteLine(
                       "Build result: " + report.summary.result +
                       ", size: " + report.summary.totalSize
                   );
-
                   EditorApplication.Exit(
                       report.summary.result == BuildResult.Succeeded ? 0 : 2
                   );
@@ -303,242 +214,77 @@ jobs:
           }
           '@ | Set-Content -Path "$dir/CiAndroidBuild.cs" -Encoding utf8
 
-      - name: Build Android with Unity (live progress every 30 seconds)
-        env:
-          EXPECTED_MINUTES: ${{ inputs.expected_minutes }}
+      - name: Build Android with Unity (live log)
         run: |
           New-Item -ItemType Directory -Force -Path build/Android | Out-Null
-
           $here = (Get-Location).Path
           $env:CI_BUILD_OUTPUT = Join-Path $here 'build\Android\app.apk'
-          $script:memoryLog = Join-Path $here 'mem.csv'
-          "minute,free_ram_mb,commit_used_mb,editor_ws_mb" | Set-Content $script:memoryLog
-
+          $memoryLog = Join-Path $here 'mem.csv'
+          "minute,free_ram_mb,commit_used_mb,editor_ws_mb" | Set-Content $memoryLog
           $project = (Resolve-Path src).Path
           $script:unityLog = Join-Path $here 'unity-build.log'
+          $script:reader = $null
 
-          $unityArgs = @(
-            '-batchmode',
-            '-nographics',
-            '-quit',
-            '-projectPath', $project,
-            '-buildTarget', 'Android',
-            '-executeMethod', 'CiAndroidBuild.Build',
-            '-logFile', $script:unityLog
-          )
-
-          # Unity.exe is a GUI-subsystem binary: PowerShell's & operator does
-          # NOT wait for GUI apps ($LASTEXITCODE stays $null). Start-Process
-          # with -PassThru (no -Wait) lets us poll the process and stream the
-          # log plus a progress bar to the Actions console while it runs.
-          # Arguments are pre-quoted because an array passed to
-          # -ArgumentList is joined with spaces WITHOUT quoting.
-          $quotedArgs = $unityArgs | ForEach-Object {
-            if ($_ -match '\s') { '"{0}"' -f $_ } else { $_ }
-          }
-          $unityProcess = Start-Process `
-            -FilePath $env:UNITY_EXE `
-            -ArgumentList ($quotedArgs -join ' ') `
-            -PassThru
-
-          # ---- live progress plumbing --------------------------------------
-          $script:logOffset = [long]0
-          $script:phase = 'starting'
-          $script:phaseRank = @{
-            'starting'               = 0
-            'importing assets'       = 1
-            'compiling scripts'      = 2
-            'building player data'   = 3
-            'IL2CPP code generation' = 4
-            'gradle packaging'       = 5
-          }
-
-          # -match is case-insensitive in PowerShell; these patterns cover
-          # license errors, compile errors, and every build phase milestone.
-          $script:interesting = 'error CS|Exception|failed|out of memory|Licen|Refresh completed|Importing|Compilation|Building [Pp]layer|BuildPlayer|Build result|Build succeeded|Build Finished|il2cpp|Gradle|> Task :|\.apk|DisplayProgress'
-
-          function Set-Phase {
-            param([string]$NewPhase)
-            if ($script:phaseRank[$NewPhase] -gt $script:phaseRank[$script:phase]) {
-              $script:phase = $NewPhase
+          # Prints everything Unity has added to the log since the last call.
+          function Show-NewLog {
+            if (-not $script:reader) {
+              if (-not (Test-Path $script:unityLog)) { return }
+              $stream = [System.IO.File]::Open($script:unityLog, 'Open', 'Read', 'ReadWrite')
+              $script:reader = [System.IO.StreamReader]::new($stream)
             }
+            $text = $script:reader.ReadToEnd()
+            if ($text) { [Console]::Write($text) }
           }
 
-          # Print log lines added since the last poll. Only complete lines are
-          # consumed (the offset stops at the last newline) so a half-written
-          # line is never garbled. Unity keeps the log open for writing, so
-          # the file must be opened with ReadWrite sharing.
-          function Invoke-LogTail {
-            if (-not (Test-Path $script:unityLog)) { return }
-            $file = Get-Item $script:unityLog
-            if ($file.Length -le $script:logOffset) { return }
-
-            try {
-              $stream = [System.IO.File]::Open(
-                $script:unityLog,
-                [System.IO.FileMode]::Open,
-                [System.IO.FileAccess]::Read,
-                [System.IO.FileShare]::ReadWrite
-              )
-              try {
-                $null = $stream.Seek($script:logOffset, [System.IO.SeekOrigin]::Begin)
-                $buffer = New-Object System.IO.MemoryStream
-                $stream.CopyTo($buffer)
-                $bytes = $buffer.ToArray()
-
-                $lastNewline = -1
-                for ($i = $bytes.Length - 1; $i -ge 0; $i--) {
-                  if ($bytes[$i] -eq 10) { $lastNewline = $i; break }
-                }
-                if ($lastNewline -lt 0) { return }
-
-                $text = [System.Text.Encoding]::UTF8.GetString($bytes, 0, $lastNewline + 1)
-                $script:logOffset += $lastNewline + 1
-
-                $printed = 0
-                foreach ($line in ($text -split "\r?\n")) {
-                  if ([string]::IsNullOrWhiteSpace($line)) { continue }
-
-                  if ($line -match 'Gradle') { Set-Phase 'gradle packaging' }
-                  elseif ($line -match 'il2cpp') { Set-Phase 'IL2CPP code generation' }
-                  elseif ($line -match 'Building Player') { Set-Phase 'building player data' }
-                  elseif ($line -match 'Compilation') { Set-Phase 'compiling scripts' }
-                  elseif ($line -match 'Refresh completed|Importing') { Set-Phase 'importing assets' }
-
-                  if ($line -match $script:interesting) {
-                    Write-Output $line
-                    $printed++
-                    if ($printed -ge 200) {
-                      Write-Output '(output capped at 200 lines this tick; full log: unity-build.log)'
-                      break
-                    }
-                  }
-                }
-              }
-              finally { $stream.Dispose() }
-            }
-            catch {
-              # e.g. the log is locked exactly at poll time; do not spam this
-              # every tick - one notice is enough, tailing resumes next tick.
-              if (-not $script:tailErrorShown) {
-                Write-Output "(log tail skipped this tick: $($_.Exception.Message); will retry every tick)"
-                $script:tailErrorShown = $true
-              }
-            }
-          }
-
-          $expected = 0
-          [void][int]::TryParse("$env:EXPECTED_MINUTES", [ref]$expected)
-          if ($expected -le 0) { $expected = 210 }
+          $unityArgs = '-batchmode -nographics -quit -projectPath "{0}" -buildTarget Android -executeMethod CiAndroidBuild.Build -logFile "{1}"' -f $project, $script:unityLog
+          $unity = Start-Process -FilePath $env:UNITY_EXE -ArgumentList $unityArgs -PassThru
+          $null = $unity.Handle   # keeps ExitCode readable after exit
+          Write-Output "Unity started (PID $($unity.Id))."
 
           $t0 = Get-Date
-          Write-Output ("Unity started (PID {0}). Streaming progress every 30 seconds, estimate {1} minutes (tune the expected_minutes input). Full log: unity-build.log" -f $unityProcess.Id, $expected)
-
-          while (-not $unityProcess.HasExited) {
-            Start-Sleep -Seconds 30
-
-            # Memory sample (kept in mem.csv for the post-build report). Sum
-            # the editor AND its build workers: Android/IL2CPP builds do much
-            # of their allocation in il2cpp.exe / shader compiler processes.
-            $freeRamMb = -1
-            $editorWsMb = -1
-            try {
-              $os = Get-CimInstance Win32_OperatingSystem
-              $editorProcesses = Get-Process -Name Unity,UnityShaderCompiler,il2cpp,bee_backend -ErrorAction SilentlyContinue
-              $editorWorkingSet = ($editorProcesses | Measure-Object WorkingSet64 -Sum).Sum
-              if (-not $editorWorkingSet) { $editorWorkingSet = 0 }
-
-              $elapsedMinutes = [int][Math]::Floor(((Get-Date) - $t0).TotalMinutes)
-              $memLine = '{0},{1},{2},{3}' -f $elapsedMinutes, [int]($os.FreePhysicalMemory / 1KB), [int](($os.TotalVirtualMemorySize - $os.FreeVirtualMemory) / 1KB), [int]($editorWorkingSet / 1MB)
-              Add-Content -Path $script:memoryLog -Value $memLine
-
-              $freeRamMb = [int]($os.FreePhysicalMemory / 1KB)
-              $editorWsMb = [int]($editorWorkingSet / 1MB)
-            }
-            catch { }
-
-            Invoke-LogTail
-
-            $elapsedTotal = ((Get-Date) - $t0).TotalMinutes
-            $minutesShown = [int][Math]::Floor($elapsedTotal)
-            $pct = [int][Math]::Min(99, [Math]::Round(100 * $elapsedTotal / $expected))
-            $filled = [int](30 * $pct / 100)
-            $bar = ('#' * $filled).PadRight(30, '.')
-            $note = ''
-            if ($elapsedTotal -gt $expected) { $note = ' (past estimate, still working)' }
-            $status = '[{0}] {1}% {2}/{3} min{4} | phase: {5} | free RAM {6} MB | Unity+workers {7} MB' -f $bar, $pct, $minutesShown, $expected, $note, $script:phase, $freeRamMb, $editorWsMb
-            Write-Output $status
-          }
-
-          # Flush whatever Unity wrote between the last poll and its exit
-          # (the "Build result" line lives here).
-          Invoke-LogTail
-
-          # HasExited can be true a moment before the exit code is readable;
-          # retry briefly before giving up on it.
-          $unityProcess.Refresh()
-          $unityExitCode = $unityProcess.ExitCode
-          for ($i = 0; $null -eq $unityExitCode -and $i -lt 5; $i++) {
+          $nextSample = $t0
+          while (-not $unity.HasExited) {
             Start-Sleep -Seconds 2
-            $unityProcess.Refresh()
-            $unityExitCode = $unityProcess.ExitCode
+            Show-NewLog
+            if ((Get-Date) -ge $nextSample) {
+              $nextSample = (Get-Date).AddSeconds(30)
+              try {
+                $os = Get-CimInstance Win32_OperatingSystem
+                $ws = (Get-Process -Name Unity,UnityShaderCompiler,il2cpp,bee_backend -ErrorAction SilentlyContinue |
+                  Measure-Object WorkingSet64 -Sum).Sum
+                $line = '{0},{1},{2},{3}' -f [int][Math]::Floor(((Get-Date) - $t0).TotalMinutes), [int]($os.FreePhysicalMemory / 1KB), [int](($os.TotalVirtualMemorySize - $os.FreeVirtualMemory) / 1KB), [int]($ws / 1MB)
+                Add-Content -Path $memoryLog -Value $line
+              }
+              catch { }
+            }
           }
+          $unity.WaitForExit()
+          Show-NewLog
+          if ($script:reader) { $script:reader.Dispose() }
 
-          Write-Output "Unity exit code: $unityExitCode"
-          if ($null -eq $unityExitCode) {
-            throw "Unity exited without reporting an exit code. See unity-build.log."
+          Write-Output "`nUnity exit code: $($unity.ExitCode)"
+          if ($unity.ExitCode -ne 0) {
+            throw "Unity Android build failed with exit code $($unity.ExitCode)."
           }
-          if ($unityExitCode -ne 0) {
-            throw "Unity Android build failed with exit code $unityExitCode. See unity-build.log."
-          }
-
           if (-not (Test-Path $env:CI_BUILD_OUTPUT -PathType Leaf)) {
-            throw "Unity returned success but the APK was not created at $env:CI_BUILD_OUTPUT."
+            throw "Unity returned success but the APK was not created."
           }
-
           Get-Item $env:CI_BUILD_OUTPUT | Select-Object FullName, Length
 
-      - name: Unity log summary and memory report
+      - name: Memory report
         if: ${{ !cancelled() }}
         run: |
-          if (Test-Path unity-build.log) {
-            Write-Output "---- Unity log: key lines (last 40) ----"
-            Select-String -Path unity-build.log -Pattern 'error CS|Exception|OutOfMemory|out of memory|Build result|Build Finished|Error building Player|Insufficient|Licens' |
-              Select-Object -Last 40 |
-              ForEach-Object { $_.Line }
-
-            Write-Output "---- Unity log: last 25 lines ----"
-            Get-Content unity-build.log -Tail 25
-          }
-          else {
-            Write-Output "No unity-build.log found."
-          }
-
           if (Test-Path mem.csv) {
             $rows = @(Import-Csv mem.csv)
             if ($rows.Count -gt 0) {
-              Write-Output "---- Memory (samples: $($rows.Count), every 30 seconds) ----"
               Write-Output ("Lowest free RAM: {0} MB" -f ($rows | Measure-Object free_ram_mb -Minimum).Minimum)
-              Write-Output ("Peak commit (RAM + pagefile in use): {0} MB" -f ($rows | Measure-Object commit_used_mb -Maximum).Maximum)
-              Write-Output ("Peak editor working set (Unity + il2cpp + shader compilers): {0} MB" -f ($rows | Measure-Object editor_ws_mb -Maximum).Maximum)
-              Write-Output "Last 8 samples:"
+              Write-Output ("Peak commit (RAM + pagefile): {0} MB" -f ($rows | Measure-Object commit_used_mb -Maximum).Maximum)
+              Write-Output ("Peak Unity + workers: {0} MB" -f ($rows | Measure-Object editor_ws_mb -Maximum).Maximum)
               $rows | Select-Object -Last 8 | Format-Table -AutoSize
             }
-            else {
-              Write-Output "No memory samples were recorded."
-            }
           }
-
-          Get-CimInstance Win32_PageFileUsage |
-            Select-Object Name, AllocatedBaseSize, CurrentUsage, PeakUsage
-
           Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 2004 } -MaxEvents 3 -ErrorAction SilentlyContinue |
             Select-Object TimeCreated, Id, Message
-
-      # NOTE: there is no "Return Unity license" step anymore. A Personal .ulf
-      # is a static signed file validated offline: it is simply reused on every
-      # run. "Returning" only applies to serial-based Plus/Pro seats (and Unity
-      # Hub 3.7+ removed license returning for Personal licenses anyway).
 
       - name: Upload logs on failure
         if: ${{ failure() }}
@@ -552,17 +298,10 @@ jobs:
           retention-days: 7
 
       - name: Save Unity Library cache
-        # Skip when the exact key was restored this run: the project content
-        # that the key covers did not change, and actions/cache/save would
-        # refuse the duplicate key anyway. This is what keeps the editor
-        # install cache (multi-GB, set up by unity-setup) from being evicted.
-        if: ${{ !cancelled() && steps.library-cache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && steps.library-cache.outputs.cache-hit != 'true' && hashFiles('src/Library/**') != '' }}
         uses: actions/cache/save@v5
         with:
           path: src/Library
-          # Same env var the restore step used - NOT a fresh hashFiles()
-          # expression, which would now include the CI build script written
-          # into src/Assets/Editor during this run and never match.
           key: ${{ env.LIBRARY_CACHE_KEY }}
 
       - name: Save Gradle dependency cache
@@ -572,41 +311,26 @@ jobs:
           path: ~\.gradle\caches\modules-2
           key: ${{ env.GRADLE_CACHE_KEY }}
 
-      - name: Prune stale Library caches (keep newest per content key)
-        # With content-addressed keys every content change leaves a new
-        # entry and the 10 GB repo cache limit starts evicting things
-        # (including the editor install). Keep only the two newest
-        # Library-Android entries and the newest Gradle entry; older ones
-        # are deleted.
+      - name: Prune stale caches
         if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           $entries = gh cache list --json key,createdAt | ConvertFrom-Json
-
           foreach ($group in @('Library-Android-Windows-', 'gradle-android-deps-')) {
             $matched = @(
               $entries |
                 Where-Object { $_.key -like "$group*" } |
                 Sort-Object -Property { [datetime]$_.createdAt } -Descending
             )
-
-            Write-Output ("{0}* entries: {1}" -f $group, $matched.Count)
-            foreach ($entry in $matched) {
-              Write-Output ("  {0}  {1}" -f $entry.createdAt, $entry.key)
-            }
-
             $keep = 2
             if ($group -eq 'gradle-android-deps-') { $keep = 1 }
-
-            if ($matched.Count -gt $keep) {
-              foreach ($old in $matched | Select-Object -Skip $keep) {
-                Write-Output ("Deleting stale cache: {0}" -f $old.key)
-                gh cache delete $old.key
-              }
+            foreach ($old in $matched | Select-Object -Skip $keep) {
+              Write-Output "Deleting stale cache: $($old.key)"
+              gh cache delete $old.key
             }
           }
-          Write-Output "Prune complete."
 
       - name: Show what was built (names only)
         run: |
@@ -622,38 +346,31 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:PW)) {
             throw "ARTIFACT_PASSWORD secret is empty."
           }
-
           New-Item -ItemType Directory -Force -Path parts | Out-Null
           $buildFiles = @(Get-ChildItem build/Android -File | ForEach-Object FullName)
-
           if ($buildFiles.Count -eq 0) {
             throw "No build files found in build/Android."
           }
-
           & 7z a -t7z -mx=1 -mhe=on -v1900m "-p$env:PW" parts/output.7z @buildFiles
           if ($LASTEXITCODE -ne 0) {
             throw "7-Zip failed with exit code $LASTEXITCODE."
           }
-
           Get-ChildItem parts -File | Select-Object Name, Length
 
       - name: Publish encrypted parts as a Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           $parts = @(Get-ChildItem parts -File | ForEach-Object FullName)
           if ($parts.Count -eq 0) {
             throw "No encrypted output parts found."
           }
-
           $tag = "build-${{ github.run_number }}"
-          $ghArgs = @(
-            'release', 'create', $tag
-          ) + $parts + @(
+          $ghArgs = @('release', 'create', $tag) + $parts + @(
             '--title', $tag,
             '--notes', 'Encrypted build. Download all parts, then open output.7z.001 with 7-Zip.'
           )
-
           & gh @ghArgs
           if ($LASTEXITCODE -ne 0) {
             throw "GitHub Release creation failed with exit code $LASTEXITCODE."
