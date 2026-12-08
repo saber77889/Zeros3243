@@ -234,6 +234,18 @@ jobs:
                       "Build result: " + report.summary.result +
                       ", size: " + report.summary.totalSize
                   );
+                  // Repeat the build errors at the end of the log.
+                  foreach (var step in report.steps)
+                  {
+                      foreach (var m in step.messages)
+                      {
+                          if (m.type == UnityEngine.LogType.Error || m.type == UnityEngine.LogType.Exception)
+                          {
+                              UnityEngine.Debug.Log("CI-ERROR [" + step.name + "] " + m.content);
+                          }
+                      }
+                  }
+                  UnityEngine.Debug.Log("CI-RESULT " + report.summary.result + ", errors: " + report.summary.totalErrors);
                   EditorApplication.Exit(
                       report.summary.result == BuildResult.Succeeded ? 0 : 2
                   );
@@ -249,6 +261,10 @@ jobs:
           $memoryLog = Join-Path $here 'mem.csv'
           "minute,free_ram_mb,commit_used_mb,editor_ws_mb" | Set-Content $memoryLog
           $project = (Resolve-Path src).Path
+
+          # Gradle ran out of Java heap in packageRelease. _JAVA_OPTIONS
+          # overrides the -Xmx that Unity gives Gradle.
+          $env:_JAVA_OPTIONS = '-Xmx8g'
 
           # "-logFile -" plus -NoNewWindow sends Unity's log straight to this console.
           $unityArgs = '-batchmode -nographics -quit -projectPath "{0}" -buildTarget Android -executeMethod CiAndroidBuild.Build -logFile -' -f $project
