@@ -57,6 +57,13 @@ jobs:
             Select-Object Name, AllocatedBaseSize, CurrentUsage, PeakUsage
           Get-PSDrive C
 
+      - name: Reduce Defender overhead during the build
+        continue-on-error: true
+        run: |
+          Add-MpPreference -ExclusionPath (Get-Location).Path
+          Add-MpPreference -ExclusionPath "$env:RUNNER_TEMP"
+          Write-Output "Defender exclusions added for workspace and runner temp."
+
       - name: Checkout private repo into neutral folder
         uses: actions/checkout@v4
         with:
@@ -109,6 +116,31 @@ jobs:
             Write-Output "src/Library: not present (first run or cache miss)"
           }
 
+      - name: Install Unity license file (Personal .ulf)
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:UNITY_LICENSE)) {
+            throw "UNITY_LICENSE secret is empty. Paste the FULL content of your Unity_lic.ulf file into the secret."
+          }
+
+          $license = $env:UNITY_LICENSE.Trim()
+
+          if (($license -notmatch '<License') -and ($license -notmatch '<DeveloperData')) {
+            throw "UNITY_LICENSE does not look like a .ulf file (no <License> / <DeveloperData> element). Copy the entire Unity_lic.ulf file content, not just one field."
+          }
+
+          $dest = "C:\ProgramData\Unity\Unity_lic.ulf"
+          New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
+          [System.IO.File]::WriteAllText($dest, $license, [System.Text.UTF8Encoding]::new($false))
+
+          $info = Get-Item $dest
+          Write-Output "License file installed: $($info.FullName) ($($info.Length) bytes)"
+
+          # Validation happens at editor startup: if the license is invalid,
+          # the build step's Unity launch fails within the first minutes and
+          # the log summary step prints the license error lines.
+
       - name: Install Unity editor with Android support (no interactive UAC)
         id: unity-setup
         uses: RageAgainstThePixel/unity-setup@v3
@@ -147,76 +179,6 @@ jobs:
 
           Write-Output "Unity found: $exe"
           Add-Content -Path $env:GITHUB_ENV -Value "UNITY_EXE=$exe" -Encoding utf8
-
-      - name: Activate Unity license (Personal, .ulf file)
-        env:
-          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
-          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
-          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:UNITY_LICENSE)) {
-            throw "UNITY_LICENSE secret is empty. Paste the FULL content of your Unity Personal .ulf license file (the whole XML, starting with <?xml version=...>)."
-          }
-
-          $log = Join-Path (Get-Location).Path 'activation.log'
-          $ulf = Join-Path $env:RUNNER_TEMP 'Unity_lic.ulf'
-
-          # Write the .ulf as UTF-8 WITHOUT a BOM (a BOM can make Unity reject the file).
-          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-          [System.IO.File]::WriteAllText($ulf, $env:UNITY_LICENSE.Trim(), $utf8NoBom)
-
-          # Unity Personal licenses have NO serial number, so activation must not
-          # use -serial (that path is only for Plus/Pro seats). The supported CI
-          # flow for Personal is to install the .ulf file with -manualLicenseFile.
-          Write-Output "Activating with -manualLicenseFile ..."
-          & $env:UNITY_EXE -quit -batchmode -nographics -manualLicenseFile $ulf -logFile $log
-          $activationExitCode = $LASTEXITCODE
-
-          if ($null -eq $activationExitCode) {
-            throw "Unity.exe could not be started. UNITY_EXE='$env:UNITY_EXE'"
-          }
-          Write-Output "manualLicenseFile exit code: $activationExitCode"
-
-          # Fallback: a plain login (no serial) grants the Personal license
-          # automatically. This is exactly how GameCI generates Personal .ulf
-          # files, and it works headless because the account has no 2FA.
-          if ($activationExitCode -ne 0) {
-            if ([string]::IsNullOrWhiteSpace($env:UNITY_EMAIL) -or
-                [string]::IsNullOrWhiteSpace($env:UNITY_PASSWORD)) {
-              Write-Warning "UNITY_EMAIL / UNITY_PASSWORD secrets are empty; cannot retry activation with credentials."
-            }
-            else {
-              Write-Output "Retrying activation with Unity account credentials (no serial)..."
-              & $env:UNITY_EXE -quit -batchmode -nographics -username $env:UNITY_EMAIL -password $env:UNITY_PASSWORD -logFile $log
-              $activationExitCode = $LASTEXITCODE
-              Write-Output "credentials activation exit code: $activationExitCode"
-            }
-          }
-
-          if (Test-Path $log) {
-            Write-Output "---- activation.log: licensing-related lines ----"
-            Select-String -Path $log -Pattern 'licens|activat|error|invalid|fail' |
-              Select-Object -Last 25 |
-              ForEach-Object { $_.Line }
-
-            Write-Output "---- activation.log: last 10 lines ----"
-            Get-Content $log -Tail 10
-          }
-          else {
-            Write-Output "No activation.log was created."
-          }
-
-          if ($activationExitCode -ne 0) {
-            throw "Unity license activation failed (exit code $activationExitCode). See the activation.log lines above."
-          }
-
-          $installed = Join-Path $env:ProgramData 'Unity\Unity_lic.ulf'
-          if (Test-Path $installed) {
-            Write-Output "License installed: $installed"
-          }
-          else {
-            Write-Warning "$installed was not found after activation. Continuing; if activation truly did not take effect, the build will fail with a licensing error in unity-build.log."
-          }
 
       - name: Write CI build method
         run: |
@@ -280,7 +242,7 @@ jobs:
           $here = (Get-Location).Path
           $env:CI_BUILD_OUTPUT = Join-Path $here 'build\Android\app.apk'
           $env:MEM_LOG = Join-Path $here 'mem.csv'
-          "minute,free_ram_mb,commit_used_mb,unity_ws_mb" | Set-Content $env:MEM_LOG
+          "minute,free_ram_mb,commit_used_mb,editor_ws_mb" | Set-Content $env:MEM_LOG
 
           $mon = Start-Job -ArgumentList $env:MEM_LOG -ScriptBlock {
             param($memoryLogPath)
@@ -288,19 +250,18 @@ jobs:
 
             while ($true) {
               $os = Get-CimInstance Win32_OperatingSystem
-              $unityProcesses = Get-Process -Name Unity -ErrorAction SilentlyContinue
-
-              $unityWorkingSet = 0
-              if ($unityProcesses) {
-                $sum = ($unityProcesses | Measure-Object WorkingSet64 -Sum).Sum
-                if ($sum) { $unityWorkingSet = $sum }
-              }
+              # Sum the editor AND its build workers: Android/IL2CPP builds do
+              # much of their memory allocation in il2cpp.exe / shader compiler
+              # processes, not in Unity.exe itself.
+              $editorProcesses = Get-Process -Name Unity,UnityShaderCompiler,il2cpp,bee_backend -ErrorAction SilentlyContinue
+              $editorWorkingSet = ($editorProcesses | Measure-Object WorkingSet64 -Sum).Sum
+              if (-not $editorWorkingSet) { $editorWorkingSet = 0 }
 
               $line = "{0},{1},{2},{3}" -f `
                 [int]((Get-Date) - $t0).TotalMinutes, `
                 [int]($os.FreePhysicalMemory / 1KB), `
                 [int](($os.TotalVirtualMemorySize - $os.FreeVirtualMemory) / 1KB), `
-                [int]($unityWorkingSet / 1MB)
+                [int]($editorWorkingSet / 1MB)
 
               Add-Content -Path $memoryLogPath -Value $line
               Start-Sleep -Seconds 30
@@ -322,20 +283,32 @@ jobs:
               '-logFile', $unityLog
             )
 
-            & $env:UNITY_EXE @unityArgs
-            $unityExitCode = $LASTEXITCODE
-
-            if ($null -eq $unityExitCode) {
-              throw "Unity.exe could not be started. UNITY_EXE='$env:UNITY_EXE'"
+            # Unity.exe is a GUI-subsystem binary. PowerShell's & operator does
+            # NOT wait for GUI apps: it returns immediately and $LASTEXITCODE
+            # stays $null (this is why the old activation step printed
+            # "Activation exit code: " with nothing after it). Start-Process
+            # -Wait blocks until Unity exits and -PassThru exposes ExitCode.
+            # Arguments are pre-quoted because an array passed to
+            # -ArgumentList is joined with spaces WITHOUT quoting.
+            $quotedArgs = $unityArgs | ForEach-Object {
+              if ($_ -match '\s') { '"{0}"' -f $_ } else { $_ }
             }
+            $unityProcess = Start-Process `
+              -FilePath $env:UNITY_EXE `
+              -ArgumentList ($quotedArgs -join ' ') `
+              -Wait `
+              -PassThru
+            $unityExitCode = $unityProcess.ExitCode
           }
           finally {
             Stop-Job -Job $mon -ErrorAction SilentlyContinue
-            Receive-Job -Job $mon -ErrorAction SilentlyContinue | Out-Null
             Remove-Job -Job $mon -Force -ErrorAction SilentlyContinue
           }
 
           Write-Output "Unity exit code: $unityExitCode"
+          if ($null -eq $unityExitCode) {
+            throw "Unity exited without reporting an exit code. See unity-build.log."
+          }
           if ($unityExitCode -ne 0) {
             throw "Unity Android build failed with exit code $unityExitCode. See unity-build.log."
           }
@@ -351,7 +324,7 @@ jobs:
         run: |
           if (Test-Path unity-build.log) {
             Write-Output "---- Unity log: key lines (last 40) ----"
-            Select-String -Path unity-build.log -Pattern 'error CS|Exception|OutOfMemory|out of memory|Build result|Build Finished|Error building Player|Insufficient' |
+            Select-String -Path unity-build.log -Pattern 'error CS|Exception|OutOfMemory|out of memory|Build result|Build Finished|Error building Player|Insufficient|Licens' |
               Select-Object -Last 40 |
               ForEach-Object { $_.Line }
 
@@ -368,7 +341,7 @@ jobs:
               Write-Output "---- Memory (samples: $($rows.Count), every 30 seconds) ----"
               Write-Output ("Lowest free RAM: {0} MB" -f ($rows | Measure-Object free_ram_mb -Minimum).Minimum)
               Write-Output ("Peak commit (RAM + pagefile in use): {0} MB" -f ($rows | Measure-Object commit_used_mb -Maximum).Maximum)
-              Write-Output ("Peak Unity working set: {0} MB" -f ($rows | Measure-Object unity_ws_mb -Maximum).Maximum)
+              Write-Output ("Peak editor working set (Unity + il2cpp + shader compilers): {0} MB" -f ($rows | Measure-Object editor_ws_mb -Maximum).Maximum)
               Write-Output "Last 8 samples:"
               $rows | Select-Object -Last 8 | Format-Table -AutoSize
             }
@@ -383,20 +356,21 @@ jobs:
           Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 2004 } -MaxEvents 3 -ErrorAction SilentlyContinue |
             Select-Object TimeCreated, Id, Message
 
-      - name: Remove installed Unity license (Personal .ulf has no return)
-        if: ${{ always() }}
-        run: |
-          # Personal licenses activated from a .ulf file are not seat-based, so
-          # -returnlicense does not apply; the runner VM is ephemeral anyway.
-          # Just remove the installed license file for hygiene.
-          $installed = Join-Path $env:ProgramData 'Unity\Unity_lic.ulf'
-          if (Test-Path $installed) {
-            Remove-Item -Force $installed
-            Write-Output "Removed $installed"
-          }
-          else {
-            Write-Output "No installed license file found; nothing to clean up."
-          }
+      # NOTE: there is no "Return Unity license" step anymore. A Personal .ulf
+      # is a static signed file validated offline: it is simply reused on every
+      # run. "Returning" only applies to serial-based Plus/Pro seats (and Unity
+      # Hub 3.7+ removed license returning for Personal licenses anyway).
+
+      - name: Upload logs on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            unity-build.log
+            mem.csv
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Save Unity Library cache
         if: ${{ !cancelled() }}
