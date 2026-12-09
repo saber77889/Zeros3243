@@ -34,6 +34,7 @@ jobs:
               Write-Output "::add-mask::$part"
             }
           }
+
       - name: Show Windows runner resources
         run: |
           Get-CimInstance Win32_OperatingSystem |
@@ -41,6 +42,7 @@ jobs:
           Get-CimInstance Win32_PageFileUsage |
             Select-Object Name, AllocatedBaseSize, CurrentUsage, PeakUsage
           Get-PSDrive -PSProvider FileSystem
+
       - name: Configure pagefile
         continue-on-error: true
         uses: al-cheb/configure-pagefile-action@v1.4
@@ -54,12 +56,14 @@ jobs:
           Get-CimInstance Win32_PageFileUsage |
             Select-Object Name, AllocatedBaseSize, CurrentUsage, PeakUsage
           Get-PSDrive C
+
       - name: Reduce Defender overhead during the build
         continue-on-error: true
         run: |
           Add-MpPreference -ExclusionPath (Get-Location).Path
           Add-MpPreference -ExclusionPath "$env:RUNNER_TEMP"
           Write-Output "Defender exclusions added for workspace and runner temp."
+
       - name: Checkout private repo into neutral folder
         uses: actions/checkout@v4
         with:
@@ -81,6 +85,7 @@ jobs:
             throw "ProjectVersion.txt does not match UNITY_VERSION=$env:UNITY_VERSION."
           }
           Get-Content $versionFile
+
       - name: Compute Library cache key (content-addressed)
         env:
           PROJECT_HASH: ${{ hashFiles('src/Assets/**', 'src/Packages/**', 'src/ProjectSettings/**') }}
@@ -95,6 +100,7 @@ jobs:
           Write-Output "Library cache key: $key"
           Add-Content -Path $env:GITHUB_ENV -Value "LIBRARY_CACHE_KEY=$key"
           Add-Content -Path $env:GITHUB_ENV -Value "LIBRARY_CACHE_KEY_PREFIX=$prefix"
+
       - name: Restore Unity Library cache
         id: library-cache
         uses: actions/cache/restore@v5
@@ -103,6 +109,7 @@ jobs:
           key: ${{ env.LIBRARY_CACHE_KEY }}
           restore-keys: |
             ${{ env.LIBRARY_CACHE_KEY_PREFIX }}
+
       - name: Compute Gradle dependency cache key
         env:
           PKG_HASH: ${{ hashFiles('src/Packages/manifest.json', 'src/Packages/packages-lock.json') }}
@@ -110,6 +117,7 @@ jobs:
           $key = 'gradle-android-deps-{0}-{1}' -f $env:UNITY_VERSION, $env:PKG_HASH
           Write-Output "Gradle cache key: $key"
           Add-Content -Path $env:GITHUB_ENV -Value "GRADLE_CACHE_KEY=$key"
+
       - name: Restore Gradle dependency cache
         id: gradle-cache
         uses: actions/cache/restore@v5
@@ -118,6 +126,7 @@ jobs:
           key: ${{ env.GRADLE_CACHE_KEY }}
           restore-keys: |
             gradle-android-deps-${{ env.UNITY_VERSION }}-
+
       - name: Install Unity editor with Android support
         id: unity-setup
         uses: RageAgainstThePixel/unity-setup@v3
@@ -155,10 +164,12 @@ jobs:
           }
           Write-Output "Unity found: $exe"
           Add-Content -Path $env:GITHUB_ENV -Value "UNITY_EXE=$exe" -Encoding utf8
+
       - name: Install Visual C++ runtimes Unity 2020 may need
         run: |
           choco install vcredist2010 vcredist2013 -y --no-progress
           if ($LASTEXITCODE -notin 0, 3010) { throw "Runtime install failed: $LASTEXITCODE" }
+
       - name: Check that Unity can start
         run: |
           $p = Start-Process -FilePath $env:UNITY_EXE -ArgumentList '-version' -NoNewWindow -PassThru
@@ -181,6 +192,7 @@ jobs:
           }
           $missing | Sort-Object -Unique
           throw "Unity cannot start because of a missing DLL."
+
       - name: Write CI build method
         run: |
           $dir = "src/Assets/Editor"
@@ -241,6 +253,7 @@ jobs:
               }
           }
           '@ | Set-Content -Path "$dir/CiAndroidBuild.cs" -Encoding utf8
+
       - name: Build Android with Unity (live log)
         id: unity-build
         run: |
@@ -279,6 +292,7 @@ jobs:
           if (-not (Test-Path (Join-Path $env:CI_BUILD_OUTPUT 'launcher\build.gradle'))) {
             throw "Unity returned success but the Android project was not exported."
           }
+
       - name: Zip exported Gradle project (encrypted)
         id: zip-gradle
         env:
@@ -288,6 +302,7 @@ jobs:
           & 7z a -t7z -mx=1 -mhe=on -v1900m "-p$env:PW" gradle-parts/gradle-project.7z .\build\export
           if ($LASTEXITCODE -ne 0) { throw "7-Zip failed with exit code $LASTEXITCODE." }
           Get-ChildItem gradle-parts | Select-Object Name, Length
+
       - name: Package APK with Gradle (8 GB heap)
         run: |
           $player = Join-Path (Split-Path $env:UNITY_EXE) 'Data\PlaybackEngines\AndroidPlayer'
@@ -308,6 +323,7 @@ jobs:
           if (-not $apk) { throw "Gradle succeeded but no APK was found." }
           Copy-Item $apk.FullName build\Android\app.apk
           Get-Item build\Android\app.apk | Select-Object Name, Length
+
       # Unity writes the OBB expansion file during export (Split Application Binary),
       # so Gradle never copies it. Find it and add it to the output folder.
       # Generic file name on purpose: the package id must not appear in public logs.
@@ -326,6 +342,7 @@ jobs:
           $obb = $obbs | Sort-Object Length -Descending | Select-Object -First 1
           Write-Output ("OBB found, {0:N0} bytes" -f $obb.Length)
           Copy-Item $obb.FullName build/Android/app.main.obb
+
       - name: Upload Gradle project if packaging did not succeed
         if: ${{ !success() && steps.zip-gradle.outcome == 'success' }}
         env:
@@ -336,6 +353,7 @@ jobs:
           $tag = "gradle-${{ github.run_number }}-${{ github.run_attempt }}"
           & gh release create $tag @parts --title $tag --notes "Encrypted Gradle project. Download all parts, then open gradle-project.7z.001 with 7-Zip."
           if ($LASTEXITCODE -ne 0) { throw "Release upload failed with exit code $LASTEXITCODE." }
+
       - name: Memory report
         if: ${{ !cancelled() }}
         run: |
@@ -350,6 +368,7 @@ jobs:
           }
           Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 2004 } -MaxEvents 3 -ErrorAction SilentlyContinue |
             Select-Object TimeCreated, Id, Message
+
       - name: Upload logs on failure
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4
@@ -360,50 +379,13 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      # Only cache the Library from a build that finished cleanly. A Unity
-      # process killed mid-import (OOM, timeout, cancel) leaves the asset
-      # database half-written; caching that snapshot poisons every later run:
-      # each one restores it, re-imports everything, and often dies again.
-      - name: Save Unity Library cache
-        if: ${{ steps.unity-build.outcome == 'success' && steps.library-cache.outputs.cache-hit != 'true' && hashFiles('src/Library/**') != '' }}
-        uses: actions/cache/save@v5
-        with:
-          path: src/Library
-          key: ${{ env.LIBRARY_CACHE_KEY }}
-
-      - name: Save Gradle dependency cache
-        if: ${{ !cancelled() && steps.gradle-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v5
-        with:
-          path: ~\.gradle\caches\modules-2
-          key: ${{ env.GRADLE_CACHE_KEY }}
-
-      - name: Prune stale caches
-        if: ${{ !cancelled() }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          $entries = gh cache list --json key,createdAt | ConvertFrom-Json
-          foreach ($group in @('Library-Android-Windows-', 'gradle-android-deps-')) {
-            $matched = @(
-              $entries |
-                Where-Object { $_.key -like "$group*" } |
-                Sort-Object -Property { [datetime]$_.createdAt } -Descending
-            )
-            $keep = 2
-            if ($group -eq 'gradle-android-deps-') { $keep = 1 }
-            foreach ($old in $matched | Select-Object -Skip $keep) {
-              Write-Output "Deleting stale cache: $($old.key)"
-              gh cache delete $old.key
-            }
-          }
       - name: Show what was built (names only)
         run: |
           if (-not (Test-Path build/Android)) {
             throw "build/Android directory was not created."
           }
           Get-ChildItem build/Android -File | Select-Object Name, Length
+
       - name: Encrypt and split output (parts under 2 GB)
         env:
           PW: ${{ secrets.ARTIFACT_PASSWORD }}
@@ -421,6 +403,7 @@ jobs:
             throw "7-Zip failed with exit code $LASTEXITCODE."
           }
           Get-ChildItem parts -File | Select-Object Name, Length
+
       - name: Publish encrypted parts as a Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -430,7 +413,7 @@ jobs:
           if ($parts.Count -eq 0) {
             throw "No encrypted output parts found."
           }
-          $tag = "build-${{ github.run_number }}"
+          $tag = "build-${{ github.run_number }}-${{ github.run_attempt }}"
           $ghArgs = @('release', 'create', $tag) + $parts + @(
             '--title', $tag,
             '--notes', 'Encrypted build. Download all parts, then open output.7z.001 with 7-Zip.'
@@ -438,4 +421,45 @@ jobs:
           & gh @ghArgs
           if ($LASTEXITCODE -ne 0) {
             throw "GitHub Release creation failed with exit code $LASTEXITCODE."
+          }
+
+      # Caches are saved last, so a cache problem cannot block the release.
+      # Only cache the Library from a Unity build that finished cleanly: a
+      # half-written asset database would poison every later run.
+      - name: Save Unity Library cache
+        if: ${{ !cancelled() && steps.unity-build.outcome == 'success' && steps.library-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: src/Library
+          key: ${{ env.LIBRARY_CACHE_KEY }}
+
+      - name: Save Gradle dependency cache
+        if: ${{ !cancelled() && steps.gradle-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ~\.gradle\caches\modules-2
+          key: ${{ env.GRADLE_CACHE_KEY }}
+
+      - name: Prune stale caches
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $entries = gh cache list --json key,createdAt | ConvertFrom-Json
+          foreach ($group in @('Library-Android-Windows-', 'gradle-android-deps-')) {
+            $matched = @(
+              $entries |
+                Where-Object { $_.key -like "$group*" } |
+                Sort-Object -Property { [datetime]$_.createdAt } -Descending
+            )
+            $keep = 2
+            if ($group -eq 'gradle-android-deps-') { $keep = 1 }
+            foreach ($old in $matched | Select-Object -Skip $keep) {
+              Write-Output "Deleting stale cache: $($old.key)"
+              gh cache delete $old.key
+            }
           }
