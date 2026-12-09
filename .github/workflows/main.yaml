@@ -324,24 +324,179 @@ jobs:
           Copy-Item $apk.FullName build\Android\app.apk
           Get-Item build\Android\app.apk | Select-Object Name, Length
 
-      # Unity writes the OBB expansion file during export (Split Application Binary),
-      # so Gradle never copies it. Find it and add it to the output folder.
-      # Generic file name on purpose: the package id must not appear in public logs.
-      # Before installing, rename it to main.<versionCode>.<package>.obb.
-      - name: Collect OBB expansion file
-        continue-on-error: true
+      # Unity creates one oversized OBB during export; split its ZIP entries
+      # into standard main and patch expansion files before packaging.
+      # Keep generic names in public logs; rename both files before installing.
+      - name: Split OBB into main and patch expansion files
         run: |
-          $obbs = @(Get-ChildItem build -Recurse -File -Filter *.obb -ErrorAction SilentlyContinue) +
-                  @(Get-ChildItem . -File -Filter *.obb -ErrorAction SilentlyContinue)
-          if ($obbs.Count -eq 0) {
-            Write-Warning "No .obb file found. Largest files in the export (size and extension only):"
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression
+
+          $outputDir = [System.IO.Path]::GetFullPath('build/Android')
+          New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
+          $obbFiles = @(
+            @(Get-ChildItem build -Recurse -File -Filter *.obb -ErrorAction SilentlyContinue) +
+            @(Get-ChildItem . -File -Filter *.obb -ErrorAction SilentlyContinue) |
+              Where-Object { -not $_.FullName.StartsWith($outputDir, [System.StringComparison]::OrdinalIgnoreCase) } |
+              Sort-Object -Property FullName -Unique
+          )
+          if ($obbFiles.Count -eq 0) {
             Get-ChildItem build/export -Recurse -File | Sort-Object Length -Descending |
               Select-Object -First 5 | ForEach-Object { "{0} bytes {1}" -f $_.Length, $_.Extension }
-            return
+            throw "Unity did not produce an OBB expansion file."
           }
-          $obb = $obbs | Sort-Object Length -Descending | Select-Object -First 1
-          Write-Output ("OBB found, {0:N0} bytes" -f $obb.Length)
-          Copy-Item $obb.FullName build/Android/app.main.obb
+          if ($obbFiles.Count -ne 1) {
+            $obbFiles | ForEach-Object { "OBB candidate size: {0:N0} bytes" -f $_.Length }
+            throw "Expected one source OBB to split, found $($obbFiles.Count); refusing to omit expansion data."
+          }
+          $source = $obbFiles[0]
+          Write-Output ("Splitting Unity OBB, {0:N0} bytes" -f $source.Length)
+
+          $mainPath = Join-Path $outputDir 'app.main.obb'
+          $patchPath = Join-Path $outputDir 'app.patch.obb'
+          $mainTemp = "$mainPath.tmp"
+          $patchTemp = "$patchPath.tmp"
+          foreach ($path in @($mainPath, $patchPath, $mainTemp, $patchTemp)) {
+            if (Test-Path -LiteralPath $path) {
+              Remove-Item -LiteralPath $path -Force
+            }
+          }
+
+          function Copy-ObbEntry {
+            param($SourceEntry, $DestinationArchive)
+            $destinationEntry = $DestinationArchive.CreateEntry(
+              $SourceEntry.FullName,
+              [System.IO.Compression.CompressionLevel]::Optimal
+            )
+            $sourceStream = $SourceEntry.Open()
+            $destinationStream = $destinationEntry.Open()
+            try {
+              $sourceStream.CopyTo($destinationStream)
+            }
+            finally {
+              $destinationStream.Dispose()
+              $sourceStream.Dispose()
+            }
+          }
+
+          function Write-ObbArchive {
+            param(
+              [string]$Path,
+              [System.Collections.Generic.List[System.IO.Compression.ZipArchiveEntry]]$Entries,
+              [System.IO.Compression.ZipArchiveEntry]$CompatibilityMarker
+            )
+            $stream = [System.IO.File]::Open(
+              $Path,
+              [System.IO.FileMode]::CreateNew,
+              [System.IO.FileAccess]::ReadWrite,
+              [System.IO.FileShare]::None
+            )
+            $archive = [System.IO.Compression.ZipArchive]::new(
+              $stream,
+              [System.IO.Compression.ZipArchiveMode]::Create
+            )
+            try {
+              foreach ($entry in $Entries) {
+                Copy-ObbEntry $entry $archive
+              }
+              Copy-ObbEntry $CompatibilityMarker $archive
+            }
+            finally {
+              $archive.Dispose()
+              $stream.Dispose()
+            }
+          }
+
+          $inputStream = $null
+          $inputArchive = $null
+          try {
+            $inputStream = [System.IO.File]::OpenRead($source.FullName)
+            $inputArchive = [System.IO.Compression.ZipArchive]::new(
+              $inputStream,
+              [System.IO.Compression.ZipArchiveMode]::Read
+            )
+            $markers = @($inputArchive.Entries | Where-Object {
+              $name = $_.FullName.TrimEnd('/')
+              if ($name -eq 'unity_obb_guid' -or $name.EndsWith('/unity_obb_guid', [System.StringComparison]::Ordinal)) {
+                return $true
+              }
+              $separator = $name.LastIndexOf('/')
+              if ($separator -lt 0 -or $name.Substring(0, $separator) -ine 'assets') {
+                return $false
+              }
+              $buildId = [guid]::Empty
+              [guid]::TryParse($name.Substring($separator + 1), [ref]$buildId)
+            })
+            if ($markers.Count -ne 1) {
+              throw "Expected one Unity expansion compatibility marker; found $($markers.Count)."
+            }
+            $marker = $markers[0]
+
+            $mainEntries = [System.Collections.Generic.List[System.IO.Compression.ZipArchiveEntry]]::new()
+            $patchEntries = [System.Collections.Generic.List[System.IO.Compression.ZipArchiveEntry]]::new()
+            [long]$mainCompressedSize = 0
+            [long]$patchCompressedSize = 0
+            $payloadEntries = @($inputArchive.Entries |
+              Where-Object { -not [object]::ReferenceEquals($_, $marker) } |
+              Sort-Object -Property CompressedLength -Descending)
+            foreach ($entry in $payloadEntries) {
+              if ($mainCompressedSize -le $patchCompressedSize) {
+                $mainEntries.Add($entry)
+                $mainCompressedSize += $entry.CompressedLength
+              }
+              else {
+                $patchEntries.Add($entry)
+                $patchCompressedSize += $entry.CompressedLength
+              }
+            }
+            if ($mainEntries.Count -eq 0 -or $patchEntries.Count -eq 0) {
+              throw "Unity OBB did not contain enough entries to create both expansion files."
+            }
+
+            Write-ObbArchive $mainTemp $mainEntries $marker
+            Write-ObbArchive $patchTemp $patchEntries $marker
+          }
+          finally {
+            if ($inputArchive) { $inputArchive.Dispose() }
+            elseif ($inputStream) { $inputStream.Dispose() }
+          }
+
+          $maxExpansionSize = 2L * 1024 * 1024 * 1024
+          foreach ($path in @($mainTemp, $patchTemp)) {
+            $size = (Get-Item -LiteralPath $path).Length
+            if ($size -ge $maxExpansionSize) {
+              throw "$([System.IO.Path]::GetFileName($path)) is $size bytes; expected less than 2 GiB."
+            }
+          }
+          Move-Item -LiteralPath $mainTemp -Destination $mainPath
+          Move-Item -LiteralPath $patchTemp -Destination $patchPath
+
+      - name: Verify APK and expansion files
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outputDir = 'build/Android'
+          $expected = @('app.apk', 'app.main.obb', 'app.patch.obb')
+          foreach ($name in $expected) {
+            $path = Join-Path $outputDir $name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Required build output is missing: $name"
+            }
+            if ((Get-Item -LiteralPath $path).Length -le 0) {
+              throw "Build output is empty: $name"
+            }
+          }
+          $actual = @(Get-ChildItem $outputDir -File | ForEach-Object Name | Sort-Object)
+          $expectedSorted = @($expected | Sort-Object)
+          if (($actual -join "`n") -ne ($expectedSorted -join "`n")) {
+            throw "Unexpected Android outputs: $($actual -join ', ')"
+          }
+          $maxExpansionSize = 2L * 1024 * 1024 * 1024
+          foreach ($name in @('app.main.obb', 'app.patch.obb')) {
+            $size = (Get-Item -LiteralPath (Join-Path $outputDir $name)).Length
+            if ($size -ge $maxExpansionSize) {
+              throw "$name is $size bytes; expected less than 2 GiB."
+            }
+          }
 
       - name: Upload Gradle project if packaging did not succeed
         if: ${{ !success() && steps.zip-gradle.outcome == 'success' }}
